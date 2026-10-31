@@ -11,7 +11,7 @@
  *   lio    Between(X(k-1), X(k)) = lio 帧间相对位姿。被拒帧（只转 yaw、平移没测）平移给大方差
  *   gyro   X(k).θ - X(k-1).θ = Σ(ω - B(k-1))·dt，σ² = n_g²·T + (scale·|Δθ|)²（陀螺比例误差没标过）
  *   bias   B(k) - B(k-1) 随机游走；B(0) 先验
- *   vio    X(k).θ = vio_yaw + O(s)，Huber 鲁棒核
+ *   vio    X(k).θ = vio_yaw + O(s)，Huber 鲁棒核（11-01 微空 MicoVIO 已拆掉，默认关；以后接自研 VIO）
  *   zupt   整段都静止（/imu_odom/still）：Between(X(k-1), X(k)) = 0，方差很小，零偏就靠它标出来
  *
  * 位置只有 lio 一个来源：IMU 加速度积分、VIO 位置都不进来（10-31 实测都不能用）
@@ -100,7 +100,7 @@ struct Params {
     double vio_max_dt = 0.06;       // s，离 lio 帧最近的 vio 样本超过这个时间差就不用
     double zupt_sigma_xy = 0.002;   // m
     double zupt_sigma_yaw = 0.0005; // rad
-    bool use_gyro = true, use_vio = true, use_zupt = true;
+    bool use_gyro = true, use_vio = false, use_zupt = true;   // use_vio：/vio/yaw 现在没人发
 };
 
 struct Stats {

@@ -104,13 +104,6 @@ def generate_launch_description():
         output='screen',
     )
 
-    # 微空 MicoVIO → /vio_odom：只当参考，不发 TF、不进 EKF（10-31）。串口 by-id 在节点参数 device 里
-    vio = Node(
-        package='robot_bridge',
-        executable='vio_node',
-        output='screen',
-    )
-
     lidar = Node(
         package='sllidar_ros2',
         executable='sllidar_node',
@@ -175,7 +168,6 @@ def generate_launch_description():
         tf_base, tf_laser, tf_camera, tf_cam_optical, tf_imu,
         bridge,
         imu_odom,
-        vio,
         lidar,
         lio_slam,
         TimerAction(period=1.0, actions=[lio_ekf]),

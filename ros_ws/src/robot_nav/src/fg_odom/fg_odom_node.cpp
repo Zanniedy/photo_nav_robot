@@ -58,7 +58,7 @@ public:
         vio_sub_ = create_subscription<std_msgs::msg::Float32>(
             "/vio/yaw", 10, [this](std_msgs::msg::Float32::SharedPtr m) {
                 std::lock_guard<std::mutex> lk(mu_);
-                // /vio/yaw 只有度数没时间戳：用收到的时刻（vio_node 已经扣过设备延迟才发，这里再差几 ms）
+                // /vio/yaw 只有度数没时间戳：用收到的时刻（以后自研 VIO 换成带时间戳的消息）
                 fg_->add_vio(now().seconds(), m->data * M_PI / 180.0);
             });
         still_sub_ = create_subscription<std_msgs::msg::Bool>(

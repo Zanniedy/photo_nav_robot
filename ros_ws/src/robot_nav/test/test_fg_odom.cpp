@@ -93,7 +93,9 @@ TEST(FgOdom, GyroAndVioCorrectLioYawDrift) {
     fg_odom::Params only_lio;
     only_lio.use_gyro = only_lio.use_vio = false;
     const double lio_err = std::abs(fg_odom::wrap(s.run(only_lio).pose().theta() - s.yaw(s.dur)));
-    const auto fg = s.run(fg_odom::Params());
+    fg_odom::Params p;
+    p.use_vio = true;
+    const auto fg = s.run(p);
     const double fg_err = std::abs(fg_odom::wrap(fg.pose().theta() - s.yaw(s.dur)));
     EXPECT_GT(lio_err, 10 * kDeg);
     EXPECT_LT(fg_err, 2 * kDeg);
@@ -108,7 +110,9 @@ TEST(FgOdom, VioReinitDoesNotJumpYaw) {
     s.vio_jump_at = 12.0;
     s.vio_offset2 = 1.0 + 80 * kDeg;   // 重新初始化后 VIO yaw 零点变了 80°
     std::vector<double> err;
-    const auto fg = s.run(fg_odom::Params(), &err);
+    fg_odom::Params p;
+    p.use_vio = true;
+    const auto fg = s.run(p, &err);
     EXPECT_EQ(fg.stats().vio_sessions, 2);
     double worst = 0.0;
     for (double e : err) worst = std::max(worst, std::abs(e));

@@ -51,12 +51,7 @@ add_executable(imu_odom_node src/imu_odom_node.cpp)
 target_include_directories(imu_odom_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 ament_target_dependencies(imu_odom_node rclcpp nav_msgs sensor_msgs std_msgs std_srvs)
 
-# 微空 MicoVIO（MicoLink 串口）→ /vio_odom
-add_executable(vio_node src/vio_node.cpp)
-target_include_directories(vio_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-ament_target_dependencies(vio_node rclcpp nav_msgs std_msgs)
-
-install(TARGETS robot_bridge_node imu_odom_node vio_node
+install(TARGETS robot_bridge_node imu_odom_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -71,8 +66,6 @@ if(BUILD_TESTING)
   target_include_directories(test_cmd_control PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   ament_add_gtest(test_imu test/test_imu.cpp)
   target_include_directories(test_imu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  ament_add_gtest(test_micolink test/test_micolink.cpp)
-  target_include_directories(test_micolink PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 endif()
 
 ament_package()
