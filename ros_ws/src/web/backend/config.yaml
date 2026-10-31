@@ -53,9 +53,16 @@ greet:
   search_timeout: 40      # search 最长 s
   lost_timeout: 3         # search 中锁定的目标丢了多久放弃 s
   lock_timeout: 8         # 开始走向人后多久还没锁定目标就放弃 s（person_tracker 自己找 5s）
-  hold: 8                 # 文字显示多久 s
-  cooldown: 20            # 结束后多久内不再触发 s
+  hold: 10                # 打完招呼等待多久再继续巡逻 s（这段时间屏显示 text）
+  cooldown: 3             # 结束后多久内不再触发 s（同一个人按轨迹 id 只打一次，这里只防连着停）
   voice: greet            # 打招呼时同时播的语音（web/voice/greet_<lang>.wav），"" = 不播
+
+# 巡逻中定位丢失（mission.py）：滴滴提示 + 原地转圈让 map_localizer 边转边搜
+lost:
+  beep: beep              # web/voice/beep.wav，"" = 不播
+  beep_interval: 10       # 恢复前每多少 s 滴一次
+  turn_speed: 0.4         # 原地转速 rad/s
+  turns: 1                # 转几圈，0 = 不转；转完还没恢复就停着等人给初始位姿
 
 # 固定话语播放（voice.py）：wav 在本机用 web/voice/gen_voice.py（piper）预先合成，机器人上只播放
 voice:

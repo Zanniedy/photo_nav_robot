@@ -11,7 +11,7 @@ robot.launch.py — 实机感知全栈（无 rviz）
 import importlib.util
 import os
 import sys
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, TimerAction
 from launch.conditions import IfCondition
@@ -97,6 +97,20 @@ def generate_launch_description():
         parameters=[{'config_path': bridge_cfg}],
     )
 
+    # IMU 纯积分里程计 /imu_odom：只当参考，不发 TF、不进 EKF（10-30）
+    imu_odom = Node(
+        package='robot_bridge',
+        executable='imu_odom_node',
+        output='screen',
+    )
+
+    # 微空 MicoVIO → /vio_odom：只当参考，不发 TF、不进 EKF（10-31）。串口 by-id 在节点参数 device 里
+    vio = Node(
+        package='robot_bridge',
+        executable='vio_node',
+        output='screen',
+    )
+
     lidar = Node(
         package='sllidar_ros2',
         executable='sllidar_node',
@@ -133,6 +147,15 @@ def generate_launch_description():
         }],
     )
 
+    # 因子图里程计 /fg_odom：和 lio_ekf 并行，只做对比，不发 TF（11-01）。没装 GTSAM 时没有这个可执行文件，就不起
+    fg_odom = []
+    if os.path.exists(os.path.join(get_package_prefix('robot_nav'), 'lib', 'robot_nav', 'fg_odom_node')):
+        fg_odom = [TimerAction(period=1.0, actions=[Node(
+            package='robot_nav',
+            executable='fg_odom_node',
+            output='screen',
+        )])]
+
     slam_toolbox = Node(
         package='slam_toolbox',
         executable='async_slam_toolbox_node',
@@ -151,8 +174,11 @@ def generate_launch_description():
 
         tf_base, tf_laser, tf_camera, tf_cam_optical, tf_imu,
         bridge,
+        imu_odom,
+        vio,
         lidar,
         lio_slam,
         TimerAction(period=1.0, actions=[lio_ekf]),
+        *fg_odom,
         TimerAction(period=3.0, actions=[slam_toolbox]),
     ])

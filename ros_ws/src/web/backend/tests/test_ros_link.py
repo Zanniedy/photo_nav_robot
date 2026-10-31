@@ -1,7 +1,7 @@
 import pytest
 
 pytest.importorskip("rclpy")
-from ros_link import RosLink, person_distance
+from ros_link import RosLink, face_tracks, person_distance, target_track
 
 
 def test_person_distance():
@@ -26,3 +26,14 @@ def test_smoke_without_nav2():
         link.cancel_goal()
     finally:
         link.shutdown()
+
+
+def test_face_tracks_and_target_track():
+    st = {"frame": "map", "tracks": [
+        {"id": 1, "x": 3.0, "y": 0.0, "face_age": 0.5},
+        {"id": 2, "x": 1.0, "y": 0.0, "face_age": 0.2, "target": True},
+        {"id": 3, "x": 0.5, "y": 0.0, "face_age": None},
+        {"id": 4, "x": 2.0, "y": 0.0, "face_age": 4.0}]}
+    assert face_tracks(st, (0, 0, 0), 1.5) == [(2, 1.0), (1, 3.0)]
+    assert target_track(st, (0, 0, 0)) == (2, 1.0)
+    assert face_tracks({**st, "frame": "odom"}, (0, 0, 0), 1.5) == [] and target_track(st, None) is None

@@ -1,4 +1,4 @@
-# 交接文档（2026-10-26 更新）
+# 交接文档（2026-11-01 更新）
 
 平面移动机器人：2D 激光（思岚 C1）+ 底盘 MCU（串口上报 yaw），无轮速计。
 链路：`robot_bridge` → `lio_slam_node`（帧间 ICP）→ `lio_ekf_node` → slam_toolbox 建图 / map_localizer + Nav2（MPPI）导航，外加网页控制台 **MAX_NAV_ROBOT**（`ros_ws/src/web`）。
@@ -7,7 +7,7 @@
 - 实机：**现在统一走有线** `sunrise@192.168.10.42`（本机有线口 192.168.10.88）。无线备用：手机热点「罗莳远」（DHCP，10-26 是 10.43.231.227，会变），用 `ROBOT=sunrise@<ip> bash rsync.sh`；以后打算走公网转发。ARM64，代码在 `~/max_robot/ros_ws`，地图在 `~/max_robot/maps`
 - 同步：`bash rsync.sh`（本机执行）；**编译 + 重启用 `web/redeploy.sh [包...]`**（机器人上，ssh 里 `setsid nohup bash ~/max_robot/ros_ws/src/web/redeploy.sh robot_nav > ~/max_robot/redeploy.log 2>&1 < /dev/null &`），它会停干净、`-j4` 编译、清 FastDDS 共享内存再起后端。不要前台编译（10-26 网线松过、板子过载重启过）
 
-## 一览（10-26 23:30）
+## 一览（10-27 14:10）
 
 | 模块 | 状态 |
 |---|---|
@@ -22,17 +22,167 @@
 | 相机-雷达外参标定（只标 yaw） | 已上机器人，**没实测** |
 | 导航降速（0.18m/s、0.5rad/s、控制 5Hz）、bt_navigator 超时 1000ms | 已上机器人，**没在导航里实测** |
 | 亚博 Speech_Lib 离线命令词模块 | 不用于播报；以后可能用来听唤醒词 |
+| 后端开机自启（systemd 用户服务） | 10-27 已装，没登录重启验证过 |
+| 每人打一次招呼（轨迹 id 去重）、打完等待 10s、丢失滴滴 + 原地转、localizer 重定位确认修复 | 10-27 已上机器人编译，**没实测** |
 | 云（ECS + EMQX） | 没动 |
 
 需求（10-25 飞书「Max_robot」）：STAGE1 巡航识别到人脸后固定语音播报；STAGE2 识别到人脸后蓝牙 LED 软屏显示文字；STAGE3 识别到人脸后发信号给 AI 端交互。10-26 细化：**巡逻中看到人脸 → 搜索（走向人）→ 距离 ≤2m（靠激光+跟踪，近处人脸拍不全）→ LED `hello i am max` + 语音 → 回到眼睛、继续巡逻**。10-26 的代码都在分支 `stage1-voice`（`6d15bd9 大提交` + 之后的提交）。
 
 接下来按顺序：
+-3. **量雷达相对底盘中心的位置**：原地转时实际旋转中心在 `base_link` 前 0.20m、右 0.06m（≈雷达位置），转 90° 平移 0.3~0.4m（见 11-01 一节）。量完改 `robot.launch.py` 的 `base_link→laser`（相机也是 0.25）
+-2. 人多时 lio 退化（用户反馈）：见 11-01 一节最后
+-1. 10-30 bridge 新协议、`/robot/imu`、`/imu_odom` 已在实车跑过（10-31 冒烟测试 lio/ekf 正常）。因子图 `/fg_odom` 已和 EKF 并行跑（11-01），**还没真值对比**（开导航用 map_localizer 当真值）
+0. **先查 10-27 14:10 的异常**（见 10-27 一节「部署后」）：base 没起来、后端有 RCLError，之后机器人掉线
 1. 重新标定相机（640x480，网页相机窗口「标定」），再做相机-雷达外参标定（「人员跟随 → 相机-雷达外参」）
 2. 巡逻遇人复测：看打招呼时屏和语音有没有出来；音量 `config.yaml` 的 `voice.volume`
 3. 导航（降速后）和定位丢失恢复实测：「任务」页签看 丢失 → 恢复 → 巡逻；后端日志看 `外扩搜索：...`
 4. 剩下的 CPU 大头：rosbridge（网页开着 ~100%，网页 `/tf` 订阅没节流）、person_tracker ~80%
-5. 机器人时间：没 RTC、NTP 没生效，重启后回到 2000-01-01（10-26 用 `sudo date -s` 手动设过）；后端没做开机自启
+5. 机器人时间：没 RTC、NTP 没生效，重启后回到 2000-01-01（10-26 用 `sudo date -s` 手动设过）。后端开机自启：10-27 已装（见 10-27 一节）
 6. 跑 v3 模型转换（Softmax 放 BPU），目标 50ms/帧；实际环境拍照重新校准正式版模型
+
+## 2026-10-31 ~ 11-01：微空 MicoVIO 接入、三路 odom 对齐、因子图里程计
+
+### MicoVIO（`robot_bridge/src/vio_node.cpp` + `micolink.hpp`）
+- 串口 by-id `/dev/serial/by-id/usb-MicoAir_MicoVIO_4fdb5d9202795825-if00`（USB CDC，115200 只是名义值），固件 2.10.10。10-31 23:54 USB 掉过一次重新枚举（ACM0→ACM1），by-id 不受影响，节点 2s 自动重开
+- 协议 MicoLink（没有官方文档，按实测 + 微空网页 usbmon 抓包）：`EF | dev 14 | sys 01 | id | seq | len | payload | 累加和`，小端。**要 DTR 拉高 + 主机每秒一帧心跳**才输出。浏览器 Web Serial 会在串口上留 `PARMRK`（0xFF 收成 FF FF），节点 `cfmakeraw` 清掉
+- 消息：0x56 位姿 ~60Hz（hdr、两个时间戳、9 个 float：位置/速度/欧拉角度）；0x59 status 1Hz；0x01 心跳；0x58 固定 52B 没用。**没有原始 IMU、光流、测距**。跟踪看 hdr：`0f 01 xx` = 跟踪（xx 特征点数），`08 00 ff` 没初始化，`1d/0d 03 ff` 不跟踪；flag 字段不是跟踪状态
+- 设备系 z 朝下（左转 yaw 变负），节点绕 x 转 180° 转成 ROS 约定
+- 话题：`/vio/yaw`（Float32 度，跟踪且特征点 ≥ `min_features` 30 才发）、`/vio/state`（JSON 1Hz）、`/vio_odom`（`publish_odom` 默认关）
+- 实测：**yaw 好用**（每转 90° 和 lio 差 ≤7°，静止不漂）；**平移不能用**：装得低，直走 0.1~0.2m/s 时 VIO 速度≈0、位置不动（特征点 77→52，地面在画面里移动太快），原地转反而报 0.2m/s。要用平移得装高再测
+- 朝上对天花板不行（10-31 在本机测过：不初始化 / status 1025）；网页「安装角度」是水平面内的 yaw 安装角，不是朝上朝下，测试时改成了 180°
+- 脚本：`scripts/micolink_dump.py`（原始帧录 csv，要先停 vio_node，两个进程同时读会把帧拆坏）
+
+### 三路 odom 对齐冒烟测试
+- `scripts/odom_align.py`：录 `/lio_ekf_odom`（参考）、`/lio_odom`、`/fg_odom`、`/imu_odom`、`/vio_odom`，2D 相似变换拟合（转角、镜像、尺度、残差）
+- `scripts/smoke_drive.py`：低速自动路线（直走 1.0 → 左转 90 → 0.8 → 右转 90 → 0.6，`--back` 是回程），前方 ±30° <0.7m 停，转弯按 ekf yaw 闭环。**遥控器要关**，人在旁边
+- 结果：lio/ekf 对齐（残差 7mm）。imu_odom yaw 对、位置不能用（转弯时跳 2~3m）。VIO 见上
+- **原地转的旋转中心不在 base_link**：6 段原地转拟合出旋转中心在 base_link 系 (+0.20, −0.06)m（ekf、lio 一致，残差 5cm），基本就是雷达位置。要么 `base_link→laser` 的 0.25 错了（雷达其实在底盘中心），要么底盘真绕雷达附近转。**等量了再改**
+- 静止时 lio 位置也抖 3~9cm（10-31 23:5x 末尾 8s：std 34mm、峰峰 94mm），ekf 只压了一点；匀速直走时 lio 每秒位移在 6cm / 25cm 之间交替跳，没查
+
+### 因子图里程计 `robot_nav/src/fg_odom/`（11-01，和 EKF 并行，只做对比）
+- GTSAM 4.2（`ros-humble-gtsam`，本机、机器人都装了）`IncrementalFixedLagSmoother`，滑窗 3s。每帧 lio 一个节点 X(k)（Pose2）+ 陀螺零偏 B(k)；每段 VIO 一个 yaw 偏差 O(s)（断开 >0.5s 就算 VIO 重新初始化，开新的一段）
+- 因子：lio 帧间相对位姿（被拒帧平移大方差）；陀螺 z（`/robot/imu`）积分约束帧间转角、估零偏；`/vio/yaw`（Huber）；`/imu_odom/still` 时 ZUPT。**位置只来自 lio**
+- 输出 `/fg_odom`（不发 TF，Nav2 仍用 `/lio_ekf_odom`）、`/fg/state`（JSON：零偏、VIO 偏差 / 段数、因子数、`solve_ms`）、服务 `/fg_odom/reset`。参数都在 `fg_odom_node` 里（`use_gyro` / `use_vio` / `use_zupt` 可关）
+- CMake：`gtsam_unstable` 没导出成 target，用 `find_library`；没装 GTSAM 就跳过，launch 里找不到可执行文件也不起
+- 单测 `test_fg_odom` 4 个（静止标零偏；陀螺 + VIO 把 lio 3% 转角误差 >10° 压到 <2°；VIO 重新初始化 yaw 不跳；全关只跟 lio），本机、机器人都过
+- 实车（11-01 00:4x，同一条冒烟路线）：和 EKF 终点差 4cm、残差 2.7cm；运动时每秒位移跟 lio 一致（ZUPT 没误判）；**静止位置 std 0.1~0.4mm**（ekf 5~27mm、lio 6~34mm）；零偏 0.01~0.02°/s；25 帧 lio 被拒、VIO 重新初始化 1 次都正常接上
+- **没做**：转角谁更准没有真值（三者每次转弯差 ~2°）；机器人上每帧 9~26ms（单核 ~30%），可以调 `lag`、iSAM2 重线性化参数
+
+### 人多时 lio 退化（11-01 用户反馈，还没处理，没录数据）
+现在的 lio 在人多时容易坏的几处（看代码得出，没在人群里实测过）：
+- 雷达离地约 0.8m，正好扫人的躯干；人一多，墙被挡掉一大半
+- 动态点过滤 `dyn_max_ratio` 0.3：动态点超过 30% 就当运动预测错了、**整帧不过滤**——人多恰好就是这种时候
+- 站着不动的人不算动态，会被写进关键帧（scan-to-keyframe），人走开后这一块就对不上
+- ICP 偏离预测超过 0.1m / 0.08rad 就拒绝，被拒帧只信 yaw、平移不测；连续被拒 10 帧重置关键帧。人群里会一串串被拒，位置就停住或跳
+- lio 的 yaw 预测用的还是固件 `/robot/yaw`（静止会漂、转弯后带偏）
+- `/lio_odom` 的协方差是固定值，没有按 ICP 的退化方向给，因子图 / EKF 不知道哪个方向不可信
+计划：先在人多的地方录一段 bag（`/scan /robot/imu /vio/yaw /lio_odom /imu_odom/still`）能回放复现，再按影响大小改
+
+## 2026-10-30：底盘新固件 IMU 数据实测、去噪、惯性积分
+
+底盘 MCU 已刷新固件（`~/Downloads/上位机通信接口文档.md` v1.0）：**921600 8N1，下行 19B 不变，上行 42B @1kHz**（Yaw、Yaw_Speed、Pitch、Roll、Acc[3]、Gyro[3]）。
+
+- 新固件下旧 bridge（115200、上行 10B）一帧都收不到，`/robot/yaw` 没有发布者。**已改，见下面「bridge 改新协议」**
+- 接口文档 11.1 节有 6 个示例帧多一个字节（20B），6.3 节伪代码还按 10B 上行写，已在本机那份改正（原文件 `.md.bak`）
+- 脚本（不依赖 ROS，要独占串口，先停 base）：
+  - `robot_bridge/scripts/imu_dump.py`：只发 EN=0 心跳（车不会动），解析上行，每秒打印统计，`--csv` 存每帧，`--selftest` 用文档示例帧自测
+  - `robot_bridge/scripts/imu_analyze.py`：离线分析 CSV（numpy），自动切静止段，输出去噪前后、各级处理后积分的对比
+- 数据：机器人 `~/imu_static.csv`（静止 60s）、`~/imu_run1.csv`（300s：4 个朝向各静止、原地转、135~198s 遥控开、最后静止），本机拷在 `/tmp/imu_data/`（重启会丢）
+
+### 数据特点（实测）
+
+| 项目 | 结果 |
+|---|---|
+| 链路 | 1000Hz，300s 内 CRC 错 0 |
+| 陀螺零偏 x/y/z | −0.30 / +0.50 / −0.003 °/s；分辨率 0.03125°/s |
+| 静止噪声 std | 陀螺 0.16/0.12/0.11 °/s；加速度 0.01~0.02 m/s² |
+| 噪声频段 | 约 70% 在 10~50Hz（峰在 21~22Hz、30Hz）；相邻采样相关 0.99，1kHz 是过采样，有效带宽几十 Hz |
+| 单点尖峰 | 陀螺静止时偶尔一帧跳 ±7.8°/s（250 LSB）下一帧就回来，300s 里 gz 12 次，gx/gy 各 1~2 次 |
+| 倾角 | 绕 x +3.58°、绕 y −2.12°（共约 4.2°）。5 个朝向静止拟合：**全是 IMU 安装倾角，地面倾角 ≈0**（残差 0.03°），所以一个固定旋转就能调平 |
+| \|g\| | 9.784 |
+
+**「IMU 垃圾」主要是固件的姿态融合，不是传感器本身**：
+- 固件 Pitch/Roll 转完弯后错 3~4°（真值 +3.5°，转完显示 −0.76°、−0.63°），要几十秒才慢慢回来
+- 同时固件 Yaw 在**车静止时**还在走：71~84s 这段 14s 走了 +6.1°，陀螺积分只有 +0.04°。104~123s 也走了 +1.0°
+- 300s 总转角：固件 Yaw −718.3°（顺时针为正），自己积分陀螺比它多约 12°。其中约 7° 是上面静止时固件自己走的，另外约 5° 出在转动过程里，**没有真值（雷达那时停着），分不清是陀螺比例误差还是固件的问题**
+- 原始 Gyro[2] 静止时很稳：零偏扣掉后静止段积分只有 0.01~0.76°
+
+### 处理链（`imu_analyze.py`，都是因果的，可搬进 bridge 在线跑）
+
+1. 去单点尖峰：和前后两点都差 >3°/s、前后两点彼此接近，就换成前后均值（只晚 1 帧）
+2. 减陀螺零偏：第一段静止的均值
+3. 2 阶 Butterworth 低通 10Hz（biquad）
+4. 姿态：四元数积分陀螺，初始姿态由重力方向给（调水平）；Mahony 修正（kp=1/s，\|a\|≈g 时用加速度计把 roll/pitch 拉回，不动 yaw）
+5. 里程计：加速度转世界系减 g → 积分速度、位置；ZUPT（\|ω\|<0.5°/s 且 \|\|a\|−g\|<0.05 连续 50ms 速度清零）
+
+去噪前后（静止段，`imu_run1.csv`）：
+
+| 通道 | 前 std | 后 std | 前 峰峰 | 后 峰峰 |
+|---|---|---|---|---|
+| gx °/s | 0.159 | 0.102 | 4.92 | 2.28 |
+| gy °/s | 0.120 | 0.081 | 2.79 | 1.08 |
+| gz °/s | 0.107 | 0.074 | 1.60 | 1.24 |
+| ax m/s² | 0.0133 | 0.0075 | 0.80 | 0.18 |
+| ay m/s² | 0.0200 | 0.0150 | 0.73 | 0.42 |
+| az m/s² | 0.0089 | 0.0056 | 0.27 | 0.06 |
+
+运动段 gz 峰值 193.4 → 193.3°/s、总转角 −730.95° → −730.97°：10Hz 低通不吃转动信号。
+
+惯性积分（每段静止末尾比：倾角误差 = 算出的重力方向 vs 加速度计；位置 = 水平漂移，真值是车只在原地转，135~198s 遥控开过）：
+
+| 方案 | 倾角误差最大 | 位置漂移 @19s | @65s | @135s | @299s |
+|---|---|---|---|---|---|
+| 原始（当水平、g=9.81） | 76° | 240m | 5.2km | 21km | 112km |
+| + 调水平 | 73° | 118m | 3.8km | 15km | 89km |
+| + 减零偏 | 10.7° | 5.8m | 452m | 5.9km | 33km |
+| + 去尖峰 + 低通 | 10.7° | 5.8m | 451m | 5.9km | 33km |
+| + Mahony 倾角修正 | **0.10°** | 0.6m | 36m | 105m | 233m |
+| + ZUPT | 0.10° | 0.00003m | 0.75m | 1.15m | 23m |
+
+结论：
+- **姿态能用**：调水平 + 减零偏 + Mahony 后倾角误差 ≤0.1°（固件 3~4°）；yaw 用去尖峰、减零偏后的 Gyro[2] 积分，静止不漂（固件会漂）
+- **位置不能单靠 IMU**：最好的组合在原地转、静止为主的 300s 里还漂 23m，主要是 135~198s 那 60s 运动里漂的。加速度二次积分误差随时间平方涨，只能给 lio_ekf 当辅助（静止检测 / ZUPT、短时间预测），不能当里程计
+- 低通对积分几乎没影响（积分本身就是低通），对静止检测、控制反馈有用
+- **没做**：拿雷达当真值验陀螺比例（base 跑着时 `ros2 bag record /robot/imu /lio_odom` 录一段转圈的，比两边转角）
+
+### bridge 改新协议 + IMU 积分里程计（10-30）
+
+- `common.hpp`：`PcUpFrame` 42B；`UpFrameParser`（CRC 不过丢 1 字节重新对齐、滤掉 NaN/Inf）；`UpFrameAverager`（N 帧平均，Yaw 取最后一帧）。`serial.yaml` 波特率 921600
+- `robot_bridge_node`：
+  - `/robot/yaw`、`/robot/yaw_speed` 照旧（10 帧平均 → 100Hz，`yaw_avg_frames`），下游 EKF / lio 不用改。**这还是固件融合的 Yaw，转弯后会带偏、静止时会走**，以后要换成自己积分的陀螺
+  - 新话题 `/robot/imu`（`sensor_msgs/Imu`，SensorDataQoS，`imu_link` 系，5 帧平均 → 200Hz，`imu_avg_frames`）：原始陀螺（rad/s）和加速度，**不带姿态**（`orientation_covariance[0] = -1`），协方差按静止实测
+  - 时间戳：帧里没有时间，同一批到达的帧按 1ms 往前推，保证单调
+- 新节点 `imu_odom_node`（`robot.launch.py` 跟 base 一起起）：订阅 `/robot/imu`，处理和 `imu_analyze.py` 一样（开机静止 2s 标零偏、调水平，四元数积分，Mahony 修倾角，ZUPT），发 `/imu_odom`（`nav_msgs/Odometry` 50Hz，`imu_odom` → `imu_link`）和 `/imu_odom/still`（Bool，静止状态变化时发）。服务 `/imu_odom/reset` 重新标定。**不发 TF、不进 EKF**
+  - 开机 2s 内车要静止（有人推车会重新开始标定）
+  - `imu_link` 和车头的 yaw 关系没标，位置方向只在 imu 自己的系里有意义
+- 单测 `test/test_imu.cpp` 7 个（文档示例帧、重新对齐、分块到达、平均、标定调平、标定期间被推、yaw 积分 + ZUPT、匀加速积分），加上 `test_cmd_control` 共 18 个全过
+- 拿 `imu_run1.csv` 喂 C++ 实现回放（200Hz，`/tmp/imu_replay/replay.cpp`）：yaw 和 Python 一致；静止段倾角误差 0.74°（只用前 2s 标定，Python 版是全部静止段，所以更好）；300s 后位置漂 61m（Python 23m，差别同样在标定段长短），只能当参考
+
+## 2026-10-27：开机自启、每人打一次招呼、定位丢失滴滴 + 原地转
+
+### 开机自启（已装、重启验证过）
+- systemd **用户服务** `web/max_nav_robot.service`（linger 已开，开机不用登录），`web/install_service.sh [--now|--remove]` 安装；改了 .service 要重跑。日志仍在 `/tmp/max_ui.log`
+- `redeploy.sh` 检测到服务已启用就改走 `systemctl --user stop/start`（不然服务外再起一个后端抢 8000）
+- 用户服务的原因：重启不要 sudo；PulseAudio 在用户会话里。开机到网页能开约 30~60s
+
+### 10-27 实测问题（13:26~13:28）
+- 只打一次招呼：第一轮打完 24s 用户就取消了（`cooldown` 20s 挡着）；第二轮打完 11s 后定位丢失，丢失/恢复期间遇人状态机不 tick
+- 定位丢失后恢复不了：打完招呼（人在 1.4m）继续巡逻 10s 内点率掉到 0.26 → lost；之后外扩搜索每次都搜满 40m（**19s/次**，132 万个位姿），全图最好只有 0.38~0.45 < `recover_score` 0.5，5 分钟没恢复。机器人在原地，局部 0.5m 圈也只有 0.4 左右，原因没查清（人围着挡激光？），40m 半径太浪费 CPU，可以考虑限到 8m
+
+### 改动（13:57 已上机器人编译、重启；**没实测**）
+- 打招呼按 person_tracker 轨迹 id 去重（`greeter.py`）：画面里多个人时挑最近的、没打过的，`/person/approach` 新字段 `target_id` 指定走向这条轨迹（`robot_interfaces` 改了，要重编 `robot_interfaces person_locator`）；中途 tracker 换成打过的人不算锁定。轨迹丢了再出现是新 id，会再打。`greet.hold` 8→**10s**（打完等待），`cooldown` 20→3s
+- 巡逻中定位丢失（`mission.py` + `config.yaml` 的 `lost:`）：每 `beep_interval` 10s 播 `web/voice/beep.wav`（滴滴，`voice.py` 找不到 `<名字>_<语言>.wav` 就用 `<名字>.wav`）；原地转 `turns` 1 圈（`turn_speed` 0.4rad/s，约 16s，`ros_link.turn()` 10Hz 发 `/cmd_vel`），转完还没恢复就停着继续滴。恢复 / 巡逻取消 / 急停时停转停滴。没在巡逻时丢失不滴不转
+- `map_localizer` 外扩搜索确认：两次搜索之间机器人在转，原来按 map→base 比一致永远对不上；候选改存 map→odom，确认时按里程计推到当前时刻再比
+- 测试：后端 116 个、person_locator 34 个、`test_global_search` 6 个全过
+- 上机器人：`bash rsync.sh`，机器人上 `setsid nohup bash ~/max_robot/ros_ws/src/web/redeploy.sh robot_interfaces person_locator robot_nav > ~/max_robot/redeploy.log 2>&1 < /dev/null &`
+- 实测要看：几个人站在路线上各打一次、打完等 10s 继续巡逻、同一个人不再打；遮激光让定位丢失 → 滴滴 + 原地转一圈（人在旁边、遥控器在手）
+
+### 部署后（14:10 检查，没查完）
+- 13:51 第一次 redeploy 失败：ssh 里命令敲了两遍，两个 colcon 同时编 `robot_interfaces`，生成文件被写坏（`JSONDecodeError: Expecting ',' delimiter`）。**redeploy 只起一个**，进度看 `cat ~/max_robot/redeploy.log` 到「完成」
+- 13:53 重跑成功（3 个包 3min56s），13:57:39 服务起来，网页 200
+- 14:09 检查：服务 active，rosbridge / points / camera / led / person 在跑，**但 base（robot_bridge、sllidar、lio_slam、lio_ekf）不在进程列表**，状态机一直「定位 无数据」；`/tmp/max_ui.log` 里有两次 `RCLError: failed to initialize wait set: the given context is not valid`（没看到是哪个进程的）
+- 紧接着机器人 ping 不通、ssh `kex_exchange_identification: Connection closed`，像是在重启或断电，原因没查
+- 下一步：机器人回来后 `uptime` 看是不是重启过；网页状态页看 base 进程日志（或 `grep -B3 -A6 Traceback /tmp/max_ui.log`）；base 起不来先在状态页手动重启 base 看报错。重启过的话时间会回到 2000-01-01（没 RTC），要 `sudo date -s`
 
 ## 2026-10-26 23:20：打招呼时 LED、语音没出来
 

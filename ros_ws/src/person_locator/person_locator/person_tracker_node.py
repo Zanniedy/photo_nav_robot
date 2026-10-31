@@ -511,11 +511,15 @@ class PersonTracker(Node):
             if gh.is_cancel_requested:
                 return self._canceled(gh, res)
             if time.time() - t0 > search_to:
-                return finish(False, f'{search_to:.0f}s 内没看到{"人脸" if face_within else "人"}')
+                who = f'#{req.target_id}' if req.target_id > 0 else ("人脸" if face_within else "人")
+                return finish(False, f'{search_to:.0f}s 内没看到{who}')
             robot = self.robot_xy()
             if robot is not None:
                 with self.lock:
-                    tr, _ = self.tracker.target(robot, self.get_clock().now().nanoseconds * 1e-9, face_within)
+                    if req.target_id > 0:       # 上层（巡逻打招呼）指定了人：只锁这一个
+                        tr = self.tracker.lock(req.target_id)
+                    else:
+                        tr, _ = self.tracker.target(robot, self.get_clock().now().nanoseconds * 1e-9, face_within)
             feedback('searching', tr, robot)
             time.sleep(0.1)
         self.get_logger().info(f'锁定 #{tr.id}，距离 {np.hypot(*(tr.xy - robot)):.2f}m，face_front={face_front}')

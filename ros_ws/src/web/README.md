@@ -20,12 +20,16 @@ pip install -r ~/max_robot/ros_ws/src/web/backend/requirements.txt
 
 开机自启：
 
+systemd 用户服务 `max_nav_robot.service`（开 linger，开机不用登录就起），装好后 `redeploy.sh` 自动改走 `systemctl --user`：
+
 ```bash
-sudo cp ~/max_robot/ros_ws/src/web/max_nav_robot.service /etc/systemd/system/max_nav_robot@.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now max_nav_robot@$(whoami)
-journalctl -u max_nav_robot@$(whoami) -f
+bash ~/max_robot/ros_ws/src/web/install_service.sh --now   # 装 + 马上起；改了 .service 要重跑
+systemctl --user status max_nav_robot                      # 状态；日志仍在 /tmp/max_ui.log
+systemctl --user restart max_nav_robot                     # 或 redeploy.sh（会清 FastDDS 共享内存）
+bash ~/max_robot/ros_ws/src/web/install_service.sh --remove
 ```
+
+崩了 5s 后自动重启；`systemctl --user stop` 停不干净时 45s 后整组 SIGKILL。
 
 ## 配置 `backend/config.yaml`
 

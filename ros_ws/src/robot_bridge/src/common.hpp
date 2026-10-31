@@ -1,5 +1,9 @@
 #pragma once
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 // ──────────────────────────────────────────────────────────────────────────────
 // CRC16: DJI/RM 标准 (poly=0x1021 反射, init=0xFFFF, 无输出异或)
@@ -72,15 +76,81 @@ struct PcDownFrame {   // PC -> MCU, 19 bytes
     uint16_t CRC16;
 };
 
-struct PcUpFrame {     // MCU -> PC, 10 bytes
-    float    Yaw;
-    float    Yaw_Speed;
+// MCU -> PC, 42 bytes @1kHz（上位机通信接口文档 v1.0，2026-10-27 固件起；之前是 10B：只有 Yaw / Yaw_Speed）
+struct PcUpFrame {
+    float    Yaw;        // °，累计角，顺时针为正（固件姿态融合，转弯后会带偏，见 HANDOFF 10-30）
+    float    Yaw_Speed;  // °/s，顺时针为正，= -Gyro[2]
+    float    Pitch;      // °
+    float    Roll;       // °
+    float    Acc[3];     // m/s²，机体系，含重力
+    float    Gyro[3];    // °/s，机体系原始轴向
     uint16_t CRC16;
 };
 
 #pragma pack(pop)
 
 static_assert(sizeof(PcDownFrame) == 19, "PcDownFrame size mismatch");
-static_assert(sizeof(PcUpFrame)   == 10, "PcUpFrame size mismatch");
+static_assert(sizeof(PcUpFrame)   == 42, "PcUpFrame size mismatch");
+
+// 上行字节流 → 帧。上行无帧头、帧间几乎没有空闲：取 42 字节验 CRC，失败丢 1 字节重试
+class UpFrameParser {
+public:
+    // 每解出一帧调用 on_frame(const PcUpFrame&)；返回本次解出的帧数
+    template <class F>
+    std::size_t push(const uint8_t* data, std::size_t len, F&& on_frame) {
+        stash_.insert(stash_.end(), data, data + len);
+        std::size_t pos = 0, n = 0;
+        while (stash_.size() - pos >= sizeof(PcUpFrame)) {
+            const uint8_t* p = stash_.data() + pos;
+            PcUpFrame f;
+            if (crc16_verify(p, sizeof(PcUpFrame))) {
+                std::memcpy(&f, p, sizeof(PcUpFrame));
+                if (finite(f)) {
+                    on_frame(f);
+                    pos += sizeof(PcUpFrame);
+                    ++n;
+                    continue;
+                }
+            }
+            ++pos;
+            ++dropped_;
+        }
+        stash_.erase(stash_.begin(), stash_.begin() + pos);
+        return n;
+    }
+    std::size_t dropped() const { return dropped_; }   // 累计丢弃字节
+
+private:
+    static bool finite(const PcUpFrame& f) {
+        const float* v = &f.Yaw;
+        for (int i = 0; i < 10; ++i)
+            if (!std::isfinite(v[i])) return false;
+        return true;
+    }
+    std::vector<uint8_t> stash_;
+    std::size_t dropped_ = 0;
+};
+
+// N 帧平均（降采样）：Yaw 取最后一帧（累计角，要最新的），其余取均值
+class UpFrameAverager {
+public:
+    explicit UpFrameAverager(int n = 1) : n_(n < 1 ? 1 : n) {}
+    // 攒满 n 帧返回 true 并写 out
+    bool add(const PcUpFrame& f, PcUpFrame& out) {
+        const float* v = &f.Yaw;
+        for (int i = 1; i < 10; ++i) sum_[i] += v[i];
+        if (++k_ < n_) return false;
+        float* o = &out.Yaw;
+        o[0] = f.Yaw;
+        for (int i = 1; i < 10; ++i) { o[i] = static_cast<float>(sum_[i] / n_); sum_[i] = 0.0; }
+        out.CRC16 = 0;
+        k_ = 0;
+        return true;
+    }
+
+private:
+    int n_, k_ = 0;
+    double sum_[10] = {};
+};
 
 

@@ -4,6 +4,7 @@
 #include <std_msgs/msg/float32.hpp>
 #include <std_msgs/msg/float32_multi_array.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <sensor_msgs/msg/imu.hpp>
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <yaml-cpp/yaml.h>
 #include <cstring>
@@ -113,7 +114,11 @@ public:
         cmd_wz_sign_ = static_cast<float>(this->declare_parameter<double>("cmd_wz_sign", -1.0));
         // 静止判定 / 漂移估计
         static_thresh_      = this->declare_parameter<double>("imu_static_thresh",  0.5);   // °/s
-        static_frames_      = this->declare_parameter<int>   ("imu_static_frames",  20);
+        static_frames_      = this->declare_parameter<int>   ("imu_static_frames",  20);   // 按 100Hz（yaw_avg_frames）
+        // 新固件上行 1kHz：/robot/imu 用 imu_avg_frames 帧平均，/robot/yaw 链路用 yaw_avg_frames 帧平均
+        imu_avg_frames_     = this->declare_parameter<int>   ("imu_avg_frames",     5);
+        yaw_avg_frames_     = this->declare_parameter<int>   ("yaw_avg_frames",     10);
+        imu_frame_          = this->declare_parameter<std::string>("imu_frame",     "imu_link");
         bias_window_s_      = this->declare_parameter<double>("imu_bias_window_s",  1.0);
         bias_alpha_         = this->declare_parameter<double>("imu_bias_alpha",     0.2);
         std::string config_path = this->declare_parameter<std::string>(
@@ -146,6 +151,7 @@ public:
         // 发布话题
         yaw_pub_       = this->create_publisher<std_msgs::msg::Float32>("/robot/yaw",       10);
         yaw_speed_pub_ = this->create_publisher<std_msgs::msg::Float32>("/robot/yaw_speed", 10);
+        imu_pub_       = this->create_publisher<sensor_msgs::msg::Imu>("/robot/imu", rclcpp::SensorDataQoS());
 
         // 订阅 cmd_vel：只记录目标速度，由下面的定时器平滑后发送
         cmd_vel_sub_ = this->create_subscription<geometry_msgs::msg::Twist>(
@@ -406,11 +412,16 @@ private:
         }
     }
 
-    // ── RX worker: 从队列取原始字节，解析 PcUpFrame，发布话题 ───────────────
+    // ── RX worker: 从队列取原始字节，解析 PcUpFrame（42B @1kHz），发布话题 ────
+    // /robot/imu：原始 IMU，imu_avg_frames 帧平均（默认 5 → 200Hz），不做任何融合/修正
+    // imu_worker：yaw_avg_frames 帧平均（默认 10 → 100Hz，和旧固件一样，下游参数按 100Hz 调的）
+    // 时间戳：帧里没有时间。同一批到达的 m 帧按 1ms 间隔往前推（最后一帧 = 到达时刻），保证单调
     void rx_worker() {
-        std::vector<uint8_t> stash;
-        std::size_t total_bytes = 0;
-        std::size_t total_frames = 0;
+        UpFrameParser parser;
+        UpFrameAverager imu_avg(imu_avg_frames_), yaw_avg(yaw_avg_frames_);
+        std::size_t total_frames = 0, last_dropped = 0;
+        double last_stamp = 0.0;
+        std::vector<PcUpFrame> frames;
 
         while (running_) {
             std::vector<uint8_t> chunk;
@@ -422,43 +433,59 @@ private:
                 rx_queue_.pop();
             }
 
-            total_bytes += chunk.size();
-            // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
-            //     "[RX] raw bytes received total=%zu stash=%zu",
-            //     total_bytes, stash.size());
+            frames.clear();
+            parser.push(chunk.data(), chunk.size(), [&](const PcUpFrame& f) { frames.push_back(f); });
+            if (parser.dropped() != last_dropped) {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                    "[RX] CRC16 不过，重新对齐，累计丢弃 %zu 字节", parser.dropped());
+                last_dropped = parser.dropped();
+            }
+            if (frames.empty()) continue;
 
-            stash.insert(stash.end(), chunk.begin(), chunk.end());
-
-            while (stash.size() >= sizeof(PcUpFrame)) {
-                if (!crc16_verify(stash.data(), sizeof(PcUpFrame))) {
-                    RCLCPP_WARN(this->get_logger(),
-                        "[RX] CRC16 mismatch, re-aligning. stash[0]=0x%02X stash[1]=0x%02X",
-                        stash[0], stash[1]);
-                    stash.erase(stash.begin());
-                    continue;
-                }
-
-                PcUpFrame f{};
-                std::memcpy(&f, stash.data(), sizeof(PcUpFrame));
-                stash.erase(stash.begin(), stash.begin() + sizeof(PcUpFrame));
+            const double now = this->now().seconds();
+            const double first = std::max(now - 1e-3 * (frames.size() - 1), last_stamp + 1e-4);
+            const double step = frames.size() > 1 ? (now - first) / (frames.size() - 1) : 0.0;
+            for (std::size_t i = 0; i < frames.size(); ++i) {
+                const PcUpFrame& f = frames[i];
+                const double stamp = first + step * i;
+                last_stamp = stamp;
                 total_frames++;
-
                 RCLCPP_DEBUG_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
-                    "[RX] frame #%zu Yaw=%.3f° YawSpeed=%.3f°/s",
-                    total_frames, f.Yaw, f.Yaw_Speed);
+                    "[RX] frame #%zu Yaw=%.3f° YawSpeed=%.3f°/s", total_frames, f.Yaw, f.Yaw_Speed);
+
+                PcUpFrame m;
+                if (imu_avg.add(f, m)) publish_imu(m, stamp - 0.5e-3 * (imu_avg_frames_ - 1));
 
                 // 解包后交给 imu_worker 处理，不在此发布
-                {
+                if (yaw_avg.add(f, m)) {
                     std::lock_guard<std::mutex> lk(imu_mutex_);
                     if (imu_queue_.size() < 200) {
                         // MCU 以顺时针为正，乘 imu_yaw_sign_ 转成 ROS 约定（逆时针为正）
-                    imu_queue_.push({imu_yaw_sign_ * f.Yaw, imu_yaw_sign_ * f.Yaw_Speed,
-                            this->now().seconds()});
+                        imu_queue_.push({imu_yaw_sign_ * m.Yaw, imu_yaw_sign_ * m.Yaw_Speed, stamp});
                     }
                 }
                 imu_cv_.notify_one();
             }
         }
+    }
+
+    // 原始 IMU：机体系原始轴向（imu_link），°/s → rad/s；不给姿态（固件姿态转弯后偏 3~4°，见 HANDOFF 10-30）
+    void publish_imu(const PcUpFrame& f, double stamp) {
+        sensor_msgs::msg::Imu msg;
+        msg.header.stamp = rclcpp::Time(static_cast<int64_t>(stamp * 1e9), RCL_ROS_TIME);
+        msg.header.frame_id = imu_frame_;
+        msg.orientation_covariance[0] = -1.0;
+        msg.angular_velocity.x = f.Gyro[0] * (M_PI / 180.0);
+        msg.angular_velocity.y = f.Gyro[1] * (M_PI / 180.0);
+        msg.angular_velocity.z = f.Gyro[2] * (M_PI / 180.0);
+        msg.linear_acceleration.x = f.Acc[0];
+        msg.linear_acceleration.y = f.Acc[1];
+        msg.linear_acceleration.z = f.Acc[2];
+        // 10-30 静止实测 std（未平均）：陀螺约 0.0028rad/s、加速度约 0.015m/s²
+        const double gv = 0.0028 * 0.0028, av = 0.015 * 0.015;
+        msg.angular_velocity_covariance    = {gv, 0, 0, 0, gv, 0, 0, 0, gv};
+        msg.linear_acceleration_covariance = {av, 0, 0, 0, av, 0, 0, 0, av};
+        imu_pub_->publish(msg);
     }
 
     // ── IMU worker: 归零 + 静止零速更新(ZUPT) + bias 补偿 + 发布 ────────────
@@ -620,6 +647,9 @@ private:
     float       imu_yaw_sign_;
     double      static_thresh_;
     int         static_frames_;
+    int         imu_avg_frames_;
+    int         yaw_avg_frames_;
+    std::string imu_frame_;
     double      bias_window_s_;
     double      bias_alpha_;
     float       yaw_offset_;
@@ -632,6 +662,7 @@ private:
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_sub_;
     rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr        yaw_pub_;
     rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr        yaw_speed_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr         imu_pub_;
     rclcpp::TimerBase::SharedPtr                                tx_timer_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr    odom_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr        estop_sub_;

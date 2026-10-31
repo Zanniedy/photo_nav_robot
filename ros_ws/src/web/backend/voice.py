@@ -1,4 +1,5 @@
-"""播放固定话语（web/voice/<名字>_<语言>.wav，本机 gen_voice.py 用 piper 预先合成）
+"""播放固定话语（web/voice/<名字>_<语言>.wav，本机 gen_voice.py 用 piper 预先合成）；
+不分语言的提示音（beep.wav 滴滴）直接放 web/voice/<名字>.wav
 
 只起一个播放子进程，不等它结束；上一句还在播就先停掉。播放器默认 paplay（走 PulseAudio，USB 声卡插上即可，
 -d 指定 sink），也可以在 config.yaml 里换成 aplay -D plughw:CARD=...。
@@ -38,7 +39,9 @@ class Voice:
         self._lock = threading.Lock()
 
     def path(self, key: str) -> str:
-        return os.path.join(self.cfg.dir, f"{key}_{self.cfg.lang}.wav")
+        p = os.path.join(self.cfg.dir, f"{key}_{self.cfg.lang}.wav")
+        plain = os.path.join(self.cfg.dir, f"{key}.wav")
+        return plain if not os.path.isfile(p) and os.path.isfile(plain) else p
 
     def command(self, key: str) -> list[str]:
         cmd = shlex.split(self.cfg.player)

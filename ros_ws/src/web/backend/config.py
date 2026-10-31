@@ -41,3 +41,5 @@ TASKS: dict = dict(_cfg.get("tasks") or {})
 GREET: dict = dict(_cfg.get("greet") or {})
 # 固定话语播放（voice.VoiceConfig 的字段）
 VOICE: dict = dict(_cfg.get("voice") or {})
+# 巡逻中定位丢失：滴滴 + 原地转（mission.LostConfig 的字段）
+LOST: dict = dict(_cfg.get("lost") or {})

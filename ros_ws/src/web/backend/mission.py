@@ -5,18 +5,36 @@
                       巡逻 ──greeter search──▶ 人脸（走向人）──greeter greet──▶ 等待（屏显示 hello）──▶ 巡逻
     丢失/恢复期间：巡逻暂停（导航停下，免得带着错的位姿乱开），遇人状态机取消且不 tick；定位只要不是 lost/recovering
     （包括没开导航、没有数据）就照常
+    巡逻中丢失（我们暂停了巡逻）时还会：每 beep_interval 秒播一次「滴滴」；原地慢转 turns 圈（map_localizer 边转边搜，
+    换个朝向的扫描更容易对上），转完还没恢复就停着继续滴滴，等人给初始位姿。急停时不转（bridge 本来也不执行）
 每 report_every 秒调一次 report() 打印当前状态（runtime 里接到任务日志和进程日志）。
 """
-import time
+import math, time
+from dataclasses import dataclass, fields
 from typing import Callable
 
 LOST = ("lost", "recovering")
 
 
+@dataclass
+class LostConfig:
+    beep: str = "beep"              # 丢失时播的提示音（voice.py 的 <名字>.wav），空串 = 不播
+    beep_interval: float = 10.0     # 多久播一次 s
+    turn_speed: float = 0.4         # 原地转速 rad/s（0.3 以下贴着底盘死区，转不动）
+    turns: float = 1.0              # 转几圈，0 = 不转
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "LostConfig":
+        out = {f.name: (str if f.type in (str, "str") else float)(d[f.name]) for f in fields(cls) if f.name in (d or {})}
+        return cls(**out)
+
+
 class Mission:
     def __init__(self, runner, greeter, localizer_state: Callable[[], dict | None],
                  log: Callable[[str, str], None] = lambda kind, text: None,
-                 clock: Callable[[], float] = time.monotonic, report_every: float = 3.0):
+                 clock: Callable[[], float] = time.monotonic, report_every: float = 3.0,
+                 lost: LostConfig | None = None, say: Callable[[str], object] = lambda key: None,
+                 turn: Callable[[float, float], None] = lambda wz, duration: None):
         self.runner = runner
         self.greeter = greeter
         self.localizer_state = localizer_state     # () -> /localizer/state 的 dict，没有 / 太旧 → None
@@ -27,6 +45,11 @@ class Mission:
         self._since = clock()
         self._paused = False                       # 巡逻是因为定位丢失被我们暂停的
         self._last_report = -1e9
+        self.lost = lost or LostConfig()
+        self._say = say
+        self._turn = turn
+        self._alarm = False                        # 丢失提示中（滴滴 / 原地转）
+        self._last_beep = -1e9
 
     # ── 对外 ────────────────────────────────────────────────────────────
 
@@ -41,7 +64,16 @@ class Mission:
                 if self.runner.pause_patrol("lost"):
                     self._paused = True
                     self._log("mission", f"定位{'丢失' if lst == 'lost' else '恢复中'}，暂停巡逻")
+                    self._alarm_start()
+            if self._alarm:
+                if self._patrol() is None or self.runner.estopped:   # 巡逻被取消 / 急停：不再转、不再滴
+                    self._alarm_stop()
+                elif self.lost.beep and self._clock() - self._last_beep >= self.lost.beep_interval:
+                    self._last_beep = self._clock()
+                    self._say(self.lost.beep)
         else:
+            if self._alarm:
+                self._alarm_stop()
             if self._paused:
                 self._paused = False
                 err = self.runner.resume_patrol()
@@ -88,6 +120,19 @@ class Mission:
 
     def _patrol(self) -> dict | None:
         return self.runner.current().get("patrol")
+
+    def _alarm_start(self) -> None:
+        self._alarm = True
+        self._last_beep = -1e9
+        c = self.lost
+        if c.turns > 0 and c.turn_speed > 0 and not self.runner.estopped:
+            dur = c.turns * 2 * math.pi / c.turn_speed
+            self._turn(c.turn_speed, dur)
+            self._log("mission", f"原地转 {c.turns:g} 圈找位置（{c.turn_speed:g}rad/s，约 {dur:.0f}s）")
+
+    def _alarm_stop(self) -> None:
+        self._alarm = False
+        self._turn(0.0, 0.0)
 
     def _derive(self, lst: str | None, patrol: dict | None) -> str:
         if lst == "lost":

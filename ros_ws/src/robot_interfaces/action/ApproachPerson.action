@@ -5,6 +5,7 @@
 float32 distance        # 停在离人多远，<=0 用节点参数 approach_distance（默认 3.0m）
 float32 timeout         # 整个动作的超时 s，<=0 不限
 float32 search_timeout  # 一开始等待看到人的时间 s，<=0 用节点参数（默认 5s）
+int32 target_id         # >0：只锁这条轨迹（/person/state 的 tracks[].id），等不到就失败；0 = 最近的人
 ---
 bool success
 string message

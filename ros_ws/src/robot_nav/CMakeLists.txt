@@ -106,6 +106,19 @@ ament_target_dependencies(map_localizer_node
   rclcpp sensor_msgs nav_msgs std_msgs geometry_msgs tf2 tf2_ros
  std_srvs)
 
+# 因子图里程计（GTSAM 固定滞后平滑）：/lio_odom + 陀螺 + VIO yaw → /fg_odom。没装 ros-humble-gtsam 就跳过
+find_package(GTSAM QUIET)
+# gtsam_unstable（IncrementalFixedLagSmoother）在 ros-humble-gtsam 里没有导出成 target，按库文件找
+find_library(GTSAM_UNSTABLE_LIB gtsam_unstable)
+if(GTSAM_FOUND AND GTSAM_UNSTABLE_LIB)
+  add_executable(fg_odom_node src/fg_odom/fg_odom_node.cpp)
+  target_link_libraries(fg_odom_node gtsam ${GTSAM_UNSTABLE_LIB})
+  ament_target_dependencies(fg_odom_node rclcpp nav_msgs sensor_msgs std_msgs std_srvs)
+  install(TARGETS fg_odom_node DESTINATION lib/${PROJECT_NAME})
+else()
+  message(WARNING "没找到 GTSAM / gtsam_unstable（sudo apt install ros-humble-gtsam），不编 fg_odom_node")
+endif()
+
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_scan_matcher_2d test/test_scan_matcher_2d.cpp)
@@ -114,6 +127,10 @@ if(BUILD_TESTING)
   target_link_libraries(test_velocity_kf Eigen3::Eigen)
   ament_add_gtest(test_lio_ekf test/test_lio_ekf.cpp)
   target_link_libraries(test_lio_ekf Eigen3::Eigen)
+  if(GTSAM_FOUND AND GTSAM_UNSTABLE_LIB)
+    ament_add_gtest(test_fg_odom test/test_fg_odom.cpp)
+    target_link_libraries(test_fg_odom gtsam ${GTSAM_UNSTABLE_LIB})
+  endif()
   ament_add_gtest(test_global_search test/test_global_search.cpp)
   target_link_libraries(test_global_search Eigen3::Eigen)
   ament_add_gtest(test_lio_deskew test/test_lio_deskew.cpp)

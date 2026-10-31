@@ -163,5 +163,12 @@ class Tracker:
         self.target_id = tr.id if tr is not None else None
         return tr, changed
 
+    def lock(self, tid):
+        """锁定指定轨迹，返回它；轨迹不存在 → None（不改当前锁定）"""
+        tr = self.get(tid)
+        if tr is not None:
+            self.target_id = tid
+        return tr
+
     def release(self):
         self.target_id = None

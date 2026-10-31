@@ -33,7 +33,9 @@ def test_far_face_searches_then_greets_by_tracked_distance():
     nav.target = 1.9
     clk.t += 2; g.tick()
     assert g.state == "greet" and nav.led == [("text", "hello i am max"), "greet"]   # 屏 + 语音
-    clk.t += 8; g.tick()
+    clk.t += 9; g.tick()
+    assert g.state == "greet"                              # 等待 hold（10s）
+    clk.t += 1; g.tick()
     assert g.state == "idle" and nav.led[-1] == ("eyes",) and pat.resumed == 1 and nav.ap_cancels == 1
     assert [e["type"] for e in evs] == ["greet_search", "greet_greet", "greet_idle"]
 
@@ -43,15 +45,47 @@ def test_face_beyond_detect_distance_ignored_and_cooldown():
     nav.person = 6.0
     g.tick()
     assert g.state == "idle" and not nav.approaches
-    nav.person = 1.5                                       # 已经很近：直接打招呼，不走
+    nav.face_list = [(7, 1.5)]                             # 已经很近：直接打招呼，不走
     g.tick()
     assert g.state == "greet" and not nav.approaches
-    clk.t += 8; g.tick()
+    clk.t += 10; g.tick()
     assert g.state == "idle"
+    nav.face_list = [(7, 1.5), (8, 1.6)]
     clk.t += 5; g.tick()
     assert g.state == "idle"                               # 冷却中
     clk.t += 16; g.tick()
+    assert g.state == "greet" and g.who == 8
+
+
+def test_each_person_greeted_once():
+    """10-27 实测：画面里好几个人也只打一次招呼。现在按轨迹 id 记住，挑最近的、没打过的"""
+    g, nav, pat, clk, evs = make()
+    nav.face_list = [(3, 1.5), (4, 3.0), (5, 4.0)]
+    g.tick()
+    assert g.state == "greet" and g.who == 3               # 最近的、已经在 2m 内
+    clk.t += 10; g.tick()
+    assert g.state == "idle"
+    clk.t += 3; g.tick()
+    assert g.state == "search" and g.who == 4 and nav.approaches[-1] == (1.5, 40.0, 4)   # 指定走向 #4
+    nav.target_id, nav.target = 4, 1.8
+    clk.t += 1; g.tick()
     assert g.state == "greet"
+    clk.t += 10; g.tick()
+    nav.target = None
+    clk.t += 3; g.tick()
+    assert g.state == "search" and g.who == 5
+    # 走过去时 person_tracker 换成了打过招呼的 #3：不算锁定、不打招呼
+    nav.target_id, nav.target = 3, 1.5
+    clk.t += 1; g.tick()
+    assert g.state == "search"
+    clk.t += 10; g.tick()
+    assert g.state == "idle" and "锁定" in g.message
+    nav.face_list = [(3, 1.5), (4, 1.8), (5, 1.9)]         # 3、4 打过了，5 还没：直接打 5
+    clk.t += 3; g.tick()
+    assert g.state == "greet" and g.who == 5 and g.status()["greeted"] == 3
+    clk.t += 10; g.tick()
+    clk.t += 10; g.tick()
+    assert g.state == "idle"                               # 全打过了，不再停
 
 
 def test_search_gives_up_when_lost_or_approach_fails():

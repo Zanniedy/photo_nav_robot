@@ -52,7 +52,10 @@ class FakeNav:
         self.led: list[tuple] = []
         self.person_st: dict | None = None     # /person/state（自检）
         self.led_st: dict | None = None        # /led/state（自检）
-        self.target: float | None = None
+        self.target: float | None = None       # 锁定目标的距离（id 见 target_id）
+        self.target_id = 1
+        self.face_list: list | None = None     # faces()；None = 由 person 生成一个 id=1 的人
+        self.turns: list[tuple] = []
         self.approaches: list[tuple] = []
         self.ap_state, self.ap_ok, self.ap_cancels = "idle", True, 0
         self.loc: dict | None = {"state": "tracking", "score": 0.55, "dynamic": 0.0}
@@ -63,9 +66,13 @@ class FakeNav:
     def loc_score(self): return self.score
     def pose(self): return self.robot_pose
     def nearest_person(self, require_face=False): return self.person
-    def target_distance(self): return self.target
-    def approach_start(self, distance, timeout):
-        self.approaches.append((distance, timeout))
+    def faces(self):
+        if self.face_list is not None:
+            return sorted(self.face_list, key=lambda x: x[1])
+        return [] if self.person is None else [(1, self.person)]
+    def target_track(self): return None if self.target is None else (self.target_id, self.target)
+    def approach_start(self, distance, timeout, target_id=0):
+        self.approaches.append((distance, timeout) if target_id in (0, 1) else (distance, timeout, target_id))
         self.ap_state = "running"
         return self.ap_ok
     def approach_cancel(self): self.ap_state = "idle"; self.ap_cancels += 1
@@ -85,6 +92,7 @@ class FakeNav:
 
     def set_speed_limit(self, v): self.speed = v
     def set_estop(self, on): self.estop = on
+    def turn(self, wz, duration): self.turns.append((wz, duration))
 
     def arrive(self):
         cb, self.callback = self.callback, None

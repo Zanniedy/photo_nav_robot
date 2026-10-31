@@ -5,10 +5,10 @@ start() 在 FastAPI lifespan 里调；测试里用 install(FakeNav()) 代替，�
 """
 import os, threading
 import process_mgr, state, tasklog
-from config import GREET, ROS_DOMAIN_ID, TASKS, VOICE
+from config import GREET, LOST, ROS_DOMAIN_ID, TASKS, VOICE
 from events import EventHub
 from greeter import Greeter, GreeterConfig
-from mission import Mission
+from mission import LostConfig, Mission
 from task_runner import RunnerConfig, TaskRunner
 from voice import Voice, VoiceConfig
 
@@ -38,8 +38,9 @@ class NullNav:
     def loc_score(self): return None
     def pose(self): return None
     def nearest_person(self, require_face=False): return None
-    def target_distance(self): return None
-    def approach_start(self, distance, timeout): return False
+    def faces(self): return []
+    def target_track(self): return None
+    def approach_start(self, distance, timeout, target_id=0): return False
     def approach_cancel(self): pass
     def approach_state(self): return "idle"
     def localizer_state(self): return None
@@ -51,6 +52,7 @@ class NullNav:
     def cancel_goal(self): pass
     def set_speed_limit(self, v): pass
     def set_estop(self, on): pass
+    def turn(self, wz, duration): pass
     def shutdown(self): pass
 
 
@@ -75,7 +77,8 @@ def install(nav_port, cfg: RunnerConfig | None = None, estopped: bool = False,
     greeter = Greeter(nav_port, _Patrol(), greet_cfg or GreeterConfig.from_dict(GREET), emit=_emit,
                       say=voice.say)
     global mission
-    mission = Mission(runner, greeter, nav_port.localizer_state, log=_mission_log)
+    mission = Mission(runner, greeter, nav_port.localizer_state, log=_mission_log,
+                      lost=LostConfig.from_dict(LOST), say=voice.say, turn=nav_port.turn)
     nav_port.set_estop(estopped)
     return runner
 

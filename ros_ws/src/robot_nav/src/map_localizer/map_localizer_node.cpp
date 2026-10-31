@@ -278,7 +278,7 @@ private:
                 set_state("tracking", "局部匹配恢复，内点率 " + fmt(r.inlier_ratio));
             } else {
                 accept = false;
-                if (try_recover(*df, pts, pred, stamp.seconds(), recovered, rec_score)) {
+                if (try_recover(*df, pts, pred, T_odom_base, stamp.seconds(), recovered, rec_score)) {
                     T_map_odom = compose(recovered, inverse(T_odom_base));
                     rejects_ = 0;
                     set_state("tracking", "外扩搜索恢复，内点率 " + fmt(rec_score));
@@ -354,21 +354,25 @@ private:
     }
 
     // 恢复：每 recover_interval 秒做一次外扩搜索；连续两次结果一致才采用
+    // 两次之间机器人可能在动（丢失时后端会让它原地转），所以候选存成 map→odom，确认时按里程计推到当前时刻再比
     bool try_recover(const DistanceField& df, const std::vector<Eigen::Vector2d>& pts, const Pose2& pred,
-                     double t, Pose2& out, double& score) {
+                     const Pose2& T_odom_base, double t, Pose2& out, double& score) {
         if (t - last_search_ < recover_interval_) return false;
         last_search_ = t;
-        const Pose2 center = has_good_ ? last_good_ : pred;
+        const Pose2 center = agree_n_ ? compose(cand_, T_odom_base) : has_good_ ? last_good_ : pred;
         const auto t0 = std::chrono::steady_clock::now();
-        const SearchResult sr = expanding_search(df, pts, agree_n_ ? cand_ : center, sp_, mp_);
+        const SearchResult sr = expanding_search(df, pts, center, sp_, mp_);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         last_search_score_ = sr.score;
         last_search_radius_ = sr.radius;
         RCLCPP_INFO(get_logger(), "外扩搜索：%s 内点率 %.2f，搜到 %.1fm（%d 圈，%ld 个位姿，%.0fms）",
                     sr.found ? "找到" : "没找到", sr.score, sr.radius, sr.rings, sr.evals, ms);
         if (!sr.found) { agree_n_ = 0; return false; }
-        if (agree_n_ > 0 && std::hypot(sr.pose.x - cand_.x, sr.pose.y - cand_.y) <= agree_t_ &&
-            std::abs(wrap_angle(sr.pose.yaw - cand_.yaw)) <= agree_r_) {
+        const Pose2 mo = compose(sr.pose, inverse(T_odom_base));   // 这次结果对应的 map→odom
+        // 上次的候选按里程计推到这次扫描时刻（= center），和这次结果在 map 下比；不直接比 map→odom 的平移，
+        // 那样 odom 原点离得远时一点角度差就会放大成很大的平移差
+        if (agree_n_ > 0 && std::hypot(sr.pose.x - center.x, sr.pose.y - center.y) <= agree_t_ &&
+            std::abs(wrap_angle(sr.pose.yaw - center.yaw)) <= agree_r_) {
             agree_n_ = 0;
             out = sr.pose;
             score = sr.score;
@@ -376,7 +380,7 @@ private:
             has_good_ = true;
             return true;
         }
-        cand_ = sr.pose;              // 第一次找到：下一次在它附近确认
+        cand_ = mo;                   // 第一次找到：下一次在它附近确认（map→odom）
         agree_n_ = 1;
         last_search_ = t - recover_interval_ * 0.7;   // 确认搜索早一点做
         return false;
@@ -453,7 +457,7 @@ private:
     std::mutex  fsm_mtx_;
     std::string state_{"tracking"}, state_why_{"启动"};
     std::atomic<bool> force_recover_{false};
-    Pose2  last_good_, cand_;
+    Pose2  last_good_, cand_;            // cand_：外扩搜索待确认的 map→odom
     bool   has_good_{false};
     std::atomic<int> agree_n_{0};
     double last_search_{0.0};

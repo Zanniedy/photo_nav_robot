@@ -8,6 +8,7 @@
   急停  /robot/estop（Bool，transient local，robot_bridge 订阅）
   走向人 /person/approach（robot_interfaces/action/ApproachPerson，person_tracker 提供；greeter.py 用）
   LED   /led/text（String）、/led/eyes（Empty），led_display 的 led_node 订阅（greeter.py 用）；/led/state（自检用）
+  原地转 /cmd_vel（Twist，robot_bridge 订阅；定位丢失时 mission.py 用，10Hz 发，bridge 0.5s 没收到就停）
 导航是否启动、当前地图由后端进程管理（process_mgr / stack），构造时以函数传进来。
 """
 import json, math, threading, time
@@ -21,6 +22,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.time import Time
+from geometry_msgs.msg import Twist
 from std_msgs.msg import Bool, Empty, Float32, String
 
 SCORE_STALE = 3.0
@@ -43,12 +45,23 @@ def person_distance(state: dict, pose, face_within: float | None = None) -> floa
     return min(ds) if ds else None
 
 
-def target_distance(state: dict, pose) -> float | None:
-    """/person/state → person_tracker 当前锁定目标的距离"""
+def face_tracks(state: dict, pose, face_within: float) -> list[tuple[int, float]]:
+    """/person/state → face_within 秒内看到过脸的轨迹 [(id, 距离)]，近的在前"""
+    if pose is None or state.get("frame", "map") != "map":
+        return []
+    out = [(t["id"], math.hypot(t["x"] - pose[0], t["y"] - pose[1]))
+           for t in state.get("tracks") or [] if "x" in t and "y" in t and "id" in t
+           and t.get("face_age") is not None and t["face_age"] <= face_within]
+    return sorted(out, key=lambda x: x[1])
+
+
+def target_track(state: dict, pose) -> tuple[int, float] | None:
+    """/person/state → person_tracker 当前锁定的目标 (id, 距离)"""
     if pose is None or state.get("frame", "map") != "map":
         return None
-    ds = [math.hypot(t["x"] - pose[0], t["y"] - pose[1]) for t in state.get("tracks") or [] if t.get("target")]
-    return ds[0] if ds else None
+    ts = [(t.get("id", -1), math.hypot(t["x"] - pose[0], t["y"] - pose[1]))
+          for t in state.get("tracks") or [] if t.get("target")]
+    return ts[0] if ts else None
 
 
 class RosLink:
@@ -87,6 +100,9 @@ class RosLink:
         self._speed_pub = self.node.create_publisher(SpeedLimit, "/speed_limit", 10)
         self._led_text_pub = self.node.create_publisher(String, "/led/text", 10)
         self._led_eyes_pub = self.node.create_publisher(Empty, "/led/eyes", 10)
+        self._cmd_pub = self.node.create_publisher(Twist, "/cmd_vel", 10)
+        self._turn: tuple = (0.0, 0.0)         # (角速度, 转到 monotonic 时间)
+        self.node.create_timer(0.1, self._turn_tick)
         self._exec = MultiThreadedExecutor(num_threads=2)
         self._exec.add_node(self.node)
         self._spin = threading.Thread(target=self._exec.spin, daemon=True)
@@ -154,17 +170,25 @@ class RosLink:
             return None
         return person_distance(st, self.pose(), FACE_WITHIN if require_face else None)
 
-    def target_distance(self) -> float | None:
+    def faces(self) -> list[tuple[int, float]]:
+        st, t = self._person
+        if st is None or time.monotonic() - t > PERSON_STALE:
+            return []
+        return face_tracks(st, self.pose(), FACE_WITHIN)
+
+    def target_track(self) -> tuple[int, float] | None:
         st, t = self._person
         if st is None or time.monotonic() - t > PERSON_STALE:
             return None
-        return target_distance(st, self.pose())
+        return target_track(st, self.pose())
 
-    def approach_start(self, distance: float, timeout: float) -> bool:
-        """异步发 /person/approach；结果在 approach_state() 里看"""
+    def approach_start(self, distance: float, timeout: float, target_id: int = 0) -> bool:
+        """异步发 /person/approach（target_id > 0 只走向这条轨迹）；结果在 approach_state() 里看"""
         if self._approach is None or not self._approach.server_is_ready():
             return False
         goal = self._ApproachPerson.Goal(distance=float(distance), timeout=float(timeout))
+        if target_id > 0 and hasattr(goal, "target_id"):     # robot_interfaces 旧版没有这个字段：退回最近的人
+            goal.target_id = int(target_id)
         with self._lock:
             self._ap_seq += 1
             seq = self._ap_seq
@@ -265,3 +289,26 @@ class RosLink:
 
     def set_estop(self, on: bool) -> None:
         self._estop_pub.publish(Bool(data=bool(on)))
+
+    def turn(self, wz: float, duration: float) -> None:
+        """原地转 duration 秒（wz rad/s，正 = 逆时针）；duration <= 0 = 马上停"""
+        with self._lock:
+            was = self._turn[1] > time.monotonic()
+            self._turn = (float(wz), time.monotonic() + duration) if duration > 0 else (0.0, 0.0)
+        if duration <= 0 and was:
+            self._cmd_pub.publish(Twist())
+
+    def turning(self) -> bool:
+        return self._turn[1] > time.monotonic()
+
+    def _turn_tick(self) -> None:
+        with self._lock:
+            wz, until = self._turn
+            if not until:
+                return
+            if time.monotonic() >= until:          # 转完了：发一次 0 收尾
+                self._turn = (0.0, 0.0)
+                wz = 0.0
+        msg = Twist()
+        msg.angular.z = wz
+        self._cmd_pub.publish(msg)

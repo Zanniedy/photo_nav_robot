@@ -54,3 +54,11 @@ def test_volume_command():
     v.cfg.volume, v.cfg.player = 100, "aplay -q"
     assert v.volume_command() is None
     assert VoiceConfig.from_dict({"volume": "60"}).volume == 60
+
+
+def test_plain_wav_fallback(tmp_path):
+    from voice import Voice, VoiceConfig
+    (tmp_path / "beep.wav").write_bytes(b"x")
+    (tmp_path / "greet_en.wav").write_bytes(b"x")
+    v = Voice(VoiceConfig(dir=str(tmp_path), lang="en"))
+    assert v.path("beep").endswith("/beep.wav") and v.path("greet").endswith("/greet_en.wav")

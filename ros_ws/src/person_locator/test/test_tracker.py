@@ -61,6 +61,16 @@ def test_lock_nearest_then_keep_then_reacquire():
     assert changed and tr.id != first
 
 
+def test_lock_given_id():
+    tk = Tracker()
+    tk.update_camera(0.0, [np.array([3.0, 0.0]), np.array([1.5, 1.0])])
+    far = max(tk.tracks, key=lambda t: t.xy[0])
+    assert tk.lock(far.id) is far and tk.target_id == far.id
+    tr, changed = tk.target((0, 0), 0.0)                 # 锁定的不是最近的，也不换
+    assert tr is far and not changed
+    assert tk.lock(9999) is None and tk.target_id == far.id
+
+
 def test_nearest_requires_recent_camera():
     tk = Tracker()
     tk.update_camera(0.0, [np.array([2.0, 0.0])])
