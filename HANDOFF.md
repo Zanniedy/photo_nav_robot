@@ -56,7 +56,7 @@
 - **相机比 IMU 晚 ~100ms**（`cam_imu_calib.py` 互相关 0.933，`cam_latency: 0.10`）。原来估的 30ms 时，车一动三角化重投影 70~150px、一个地标都进不了图
 
 ### 代码 `ros_ws/src/robot_vio`
-- `src/frontend.hpp`：KLT 金字塔 + 往返检查 + 基础矩阵 RANSAC（去畸变像素）+ 网格补点，只要结构张量 λmin/λmax ≥ 0.15 的角点（格栅横条边缘点不要），点数掉到 80% 才补。原型 `vio_proto/frontend.py`
+- `src/frontend.hpp`：KLT 金字塔 + 往返检查 + 基础矩阵 RANSAC（去畸变像素）+ 网格补点，只要结构张量 λmin/λmax ≥ 0.15 的角点（格栅横条边缘点不要），点数掉到 80% 才补。原型 `robot_vio/scripts/frontend_proto.py`
 - `src/estimator.hpp`：GTSAM `IncrementalFixedLagSmoother`（lag 6s）。每关键帧 X(Pose3 T_W_imu)/V/B，地标 L(Point3) 显式进图：
   - IMU：CombinedImuFactor；开机静止 1s 标陀螺零偏、调平
   - 视觉：GenericProjectionFactor（Huber，1.5px），地标 ≥3 个关键帧、视差角 ≥1.5°、重投影 ≤3px 才进图
