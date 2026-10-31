@@ -1,7 +1,8 @@
 # 交接文档（2026-11-01 更新）
 
-平面移动机器人：2D 激光（思岚 C1）+ 底盘 MCU（串口上报 yaw），无轮速计。
+平面移动机器人：2D 激光（思岚 C1）+ 底盘 MCU（串口上报 yaw + 原始 IMU）+ 朝天 USB 相机（自研 VIO），无轮速计。驱动轮在前，原地转绕前轴（≈雷达正下方）。
 链路：`robot_bridge` → `lio_slam_node`（帧间 ICP）→ `lio_ekf_node` → slam_toolbox 建图 / map_localizer + Nav2（MPPI）导航，外加网页控制台 **MAX_NAV_ROBOT**（`ros_ws/src/web`）。
+并行在跑、还没进导航：`fg_odom_node`（lio + 陀螺，2D 因子图）、`robot_vio/vio_node`（相机 + IMU + lio 紧耦合因子图，见 11-01 第二节）
 
 - git 根：`/home/lsy/cs_project/robot`，远端 `github.com/Zanniedy/photo_nav_robot`（main；10-26 的工作在 `stage1-voice`）
 - 实机：**现在统一走有线** `sunrise@192.168.10.42`（本机有线口 192.168.10.88）。无线备用：手机热点「罗莳远」（DHCP，10-26 是 10.43.231.227，会变），用 `ROBOT=sunrise@<ip> bash rsync.sh`；以后打算走公网转发。ARM64，代码在 `~/max_robot/ros_ws`，地图在 `~/max_robot/maps`
@@ -29,9 +30,10 @@
 需求（10-25 飞书「Max_robot」）：STAGE1 巡航识别到人脸后固定语音播报；STAGE2 识别到人脸后蓝牙 LED 软屏显示文字；STAGE3 识别到人脸后发信号给 AI 端交互。10-26 细化：**巡逻中看到人脸 → 搜索（走向人）→ 距离 ≤2m（靠激光+跟踪，近处人脸拍不全）→ LED `hello i am max` + 语音 → 回到眼睛、继续巡逻**。10-26 的代码都在分支 `stage1-voice`（`6d15bd9 大提交` + 之后的提交）。
 
 接下来按顺序：
--3. **量雷达相对底盘中心的位置**：原地转时实际旋转中心在 `base_link` 前 0.20m、右 0.06m（≈雷达位置），转 90° 平移 0.3~0.4m（见 11-01 一节）。量完改 `robot.launch.py` 的 `base_link→laser`（相机也是 0.25）
--2. 人多时 lio 退化（用户反馈）：见 11-01 一节最后
--1. 10-30 bridge 新协议、`/robot/imu`、`/imu_odom` 已在实车跑过（10-31 冒烟测试 lio/ekf 正常）。因子图 `/fg_odom` 已和 EKF 并行跑（11-01），**还没真值对比**（开导航用 map_localizer 当真值）
+-4. **导航改用 VIO 融合结果**（用户 11-01 定的方向）：`vio_node` 发 TF `lio_odom→base_footprint` + Nav2 odom，参数切换、EKF 留着回退。之前要先走一段有回访的路线（矩形回到起点）验证闭合误差和局部回环
+-3. 原地转时 lio 和 VIO 的车体平移对不上（lio 偏离 0.97m、VIO 0.39m，按「驱动轮在前、base_link 在前轴后 0.25m」应该 0.5m）：量 IMU（底盘主板）位置、确认 base_link 到底在哪
+-2. 人多时 lio 退化（用户反馈）：见 11-01 第一节最后
+-1. 10-30 bridge 新协议、`/robot/imu`、`/imu_odom` 已在实车跑过（10-31 冒烟测试 lio/ekf 正常）
 0. **先查 10-27 14:10 的异常**（见 10-27 一节「部署后」）：base 没起来、后端有 RCLError，之后机器人掉线
 1. 重新标定相机（640x480，网页相机窗口「标定」），再做相机-雷达外参标定（「人员跟随 → 相机-雷达外参」）
 2. 巡逻遇人复测：看打招呼时屏和语音有没有出来；音量 `config.yaml` 的 `voice.volume`
@@ -40,7 +42,60 @@
 5. 机器人时间：没 RTC、NTP 没生效，重启后回到 2000-01-01（10-26 用 `sudo date -s` 手动设过）。后端开机自启：10-27 已装（见 10-27 一节）
 6. 跑 v3 模型转换（Softmax 放 BPU），目标 50ms/帧；实际环境拍照重新校准正式版模型
 
-## 2026-10-31 ~ 11-01：微空 MicoVIO 接入、三路 odom 对齐、因子图里程计
+## 2026-11-01：自研 VIO `robot_vio`（朝天相机 + 底盘 IMU + lio 紧耦合因子图）
+
+微空 MicoVIO 已拆掉（`robot_bridge` 里的 vio_node / micolink 删了，`fg_odom` 的 `use_vio` 默认关）。下面那节 10-31 的 MicoVIO 记录只留作参考。
+
+### 硬件、标定
+- 相机：RYS USB Camera（Realtek `0bda:1376`），by-id `/dev/v4l/by-id/usb-RYS_USB_Camera_200901010001-video-index0`，MJPG 640x480 最高 60fps（现在用 30），**没有增益**，曝光自动（`auto_exposure=3`），`exposure_dynamic_framerate=0`（不然暗了掉帧）。装在人脸相机旁边、镜头朝天，天花板在相机上方约 1.7m（格栅吊顶，横条边缘多，真角点少）
+- 内参：本机 `calibrate.py` 标的，RMS 0.26px，fx=fy=712.3，cx 339.4 cy 232.8，k1 −0.059 k2 0.145，**文件 `~/max_robot/calib/vio_camera_info.yaml`（本机、机器人都有，不在 git）**
+- 外参 `cam_rpy_deg [-3.2, -3.2, 93.0]`、`cam_xyz [0.25, 0, 0.62]`（imu_link = base_link 系）：
+  - roll/pitch：`scripts/cam_imu_calib.py`（原地左右转，画面角速度拟合 vs 陀螺 Kabsch）→ 光轴偏离竖直 4.5°
+  - yaw：`scripts/extrinsic_check.py`（run2 直走段，ekf 位姿当真值三角化，网格搜索）→ 93°，重投影 8px。`cam_mount.py` 光流估的 76.5° 被旋转带偏（25px），别用
+  - xyz 是按「挨着人脸相机」填的，没量
+- **相机比 IMU 晚 ~100ms**（`cam_imu_calib.py` 互相关 0.933，`cam_latency: 0.10`）。原来估的 30ms 时，车一动三角化重投影 70~150px、一个地标都进不了图
+
+### 代码 `ros_ws/src/robot_vio`
+- `src/frontend.hpp`：KLT 金字塔 + 往返检查 + 基础矩阵 RANSAC（去畸变像素）+ 网格补点，只要结构张量 λmin/λmax ≥ 0.15 的角点（格栅横条边缘点不要），点数掉到 80% 才补。原型 `vio_proto/frontend.py`
+- `src/estimator.hpp`：GTSAM `IncrementalFixedLagSmoother`（lag 6s）。每关键帧 X(Pose3 T_W_imu)/V/B，地标 L(Point3) 显式进图：
+  - IMU：CombinedImuFactor；开机静止 1s 标陀螺零偏、调平
+  - 视觉：GenericProjectionFactor（Huber，1.5px），地标 ≥3 个关键帧、视差角 ≥1.5°、重投影 ≤3px 才进图
+  - lio：相邻关键帧间 `/lio_odom` 平面相对运动（x y yaw，前一帧 yaw 系），晚到的先挂着等；被拒帧区间平移 σ=1m；**不加 Huber**（σ 只有 1cm，加了加速度计一漂 lio 就被压没）
+  - 平面软约束（z、roll/pitch 不变、v_z=0）、ZUPT（`/imu_odom/still`）
+  - 局部回环 `src/loop_closure.hpp`：滑出 lag 前的关键帧（地标世界坐标 + ORB 描述子）进库；新关键帧在 2m 内、20s 以前的库帧里 ORB 匹配 + PnP，高度 / 倾角 / 修正量检查 + 连续两次一致 → 当前关键帧加 x/y/yaw 约束。初始化后 5s 内不进库
+  - 第一版是「每关键帧整窗重建 + 最老帧固定先验」：合成绕圈 10m 漂 1.5m、板子上 470ms/次，已换掉
+- `src/vio_node.cpp`：自己开相机（V4L2）、订阅 `/robot/imu` `/lio_odom` `/imu_odom/still`（回调只进队列，处理线程里喂估计器），发 `/vio_odom`（child `imu_link`，**不发 TF**）、`/vio/state`（JSON 1Hz：帧率、点数、地标、各类因子数、三角化拒绝原因计数、回环）、`/vio/tracks/compressed`（5Hz，有订阅才画），服务 `/vio/reset`。配置 `config/vio.yaml`，`robot.launch.py` 跟 base 一起起（没装包或没内参文件就不起）
+- 单测 `test/test_estimator.cpp` 9 个（合成天花板地标 + 平面运动 + 绕圈两周 + lio + 回环），本机过
+- 板子上：后端 2~5ms/次，前端车动时 50~75ms/帧（瓶颈），实际处理 11~26 帧/秒，`vio_node` ~170% CPU
+
+### 工具 `robot_vio/scripts`（机器人上跑的要先停 vio_node：相机只能一个进程开）
+- `record_vio_data.py --out <目录> --drive [--fwd 2 --turn 90 --turns 4 --pause 5]`：原始 MJPG 帧（不解码）+ frames.csv + ros2 bag（imu/scan/lio/ekf/fg/still）
+- `bag_to_csv.py <目录>`（本机，ROS 环境）→ CSV；`vio_replay <目录> config/vio.yaml [key=value ...]`（`build/robot_vio/vio_replay`，几秒跑完一段）
+- `cam_imu_calib.py`（时间差 + 光轴倾角）、`extrinsic_check.py`（ekf 位姿当真值搜 yaw / 时间差 / 位置）、`cam_mount.py`（粗估朝向，别信 yaw）
+- 数据：本机 `~/max_robot/vio_data/run2`（直走 1.05m + 左转 85°）、`run3`（直走 2.05m + 原地一整圈），卷尺量的直走距离是真值
+
+### 真机离线回放结果（11-01，run2 / run3）
+
+| 来源 | 直走误差 run2 / run3 | 静止抖动 | 备注 |
+|---|---|---|---|
+| lio 原始 | +8.3% / +6.7% | 2.6~3.8mm | 多出来的大头是静止段抖动，不全是尺度 |
+| EKF（导航现在用的） | +9.1% / +6.8% | 1.7~2.5mm | 转角用固件 yaw，一圈少 6° |
+| `/fg_odom` | +2.6% / +1.6% | 0~1mm | |
+| 图：lio + IMU | −2.7% / +3.3% | ~1mm | |
+| 图：视觉 + IMU（不用 lio） | +10.5% / +21.7% | | 地标进不了图，run3 重置 1 次：**底盘加速度计撑不起纯 VIO** |
+| **图：lio + IMU + 视觉** | **+2.6% / +2.3%** | ~1mm | 地标中位 36 / 5（原地转时相机≈在旋转中心，没视差） |
+
+- 这两段里提升主要来自 IMU（ZUPT + 陀螺）压住 lio 的静止抖动，**视觉贡献还小**；局部回环没触发过（没回访），**真机没验证**
+- 原地转时车体中心偏离：lio/EKF 0.97m、VIO 0.39m，理论 0.5m（驱动轮在前、base_link 在前轴后 0.25m）——lio 平移和 VIO 打架，没查完
+
+### 坑
+- 底盘不执行 PC 指令（遥控器开着 / 没电）时 smoke_drive 会「超时」，lio 静止抖动看起来像车在晃——11-01 有一轮因此误判成「lio 在这个位置退化」，作废
+- 机器人上 `pgrep -f vio_node` 会匹配到 ssh 命令自己，停节点用 `pidof vio_node`
+- 停了 vio_node 要恢复：网页状态页重启 base，或 `POST /api/proc/base/restart`（要先登录）
+- `gtsam_unstable` 没导出 CMake target，用 `find_library`；机器人上编 `robot_vio` ~4~6min（GTSAM 模板重，测试文件也要编）
+- 机器人已有固定 8G swap（`/swapfile`，fstab），不用再开
+
+## 2026-10-31 ~ 11-01：微空 MicoVIO 接入（已拆）、三路 odom 对齐、因子图里程计
 
 ### MicoVIO（`robot_bridge/src/vio_node.cpp` + `micolink.hpp`）
 - 串口 by-id `/dev/serial/by-id/usb-MicoAir_MicoVIO_4fdb5d9202795825-if00`（USB CDC，115200 只是名义值），固件 2.10.10。10-31 23:54 USB 掉过一次重新枚举（ACM0→ACM1），by-id 不受影响，节点 2s 自动重开
