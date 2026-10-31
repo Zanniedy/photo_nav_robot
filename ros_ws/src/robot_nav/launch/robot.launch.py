@@ -149,6 +149,21 @@ def generate_launch_description():
             output='screen',
         )])]
 
+    # 自研 VIO /vio_odom：朝上的 RYS USB 相机 + /robot/imu（11-01），只做对比、不发 TF。
+    # 没装 robot_vio 或者相机没标定（~/max_robot/calib/vio_camera_info.yaml）就不起
+    vio = []
+    try:
+        vio_share = get_package_share_directory('robot_vio')
+        if os.path.exists(os.path.expanduser('~/max_robot/calib/vio_camera_info.yaml')):
+            vio = [TimerAction(period=2.0, actions=[Node(
+                package='robot_vio',
+                executable='vio_node',
+                output='screen',
+                parameters=[os.path.join(vio_share, 'config', 'vio.yaml')],
+            )])]
+    except Exception:   # noqa: BLE001  包没装
+        pass
+
     slam_toolbox = Node(
         package='slam_toolbox',
         executable='async_slam_toolbox_node',
@@ -172,5 +187,6 @@ def generate_launch_description():
         lio_slam,
         TimerAction(period=1.0, actions=[lio_ekf]),
         *fg_odom,
+        *vio,
         TimerAction(period=3.0, actions=[slam_toolbox]),
     ])

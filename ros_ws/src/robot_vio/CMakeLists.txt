@@ -1,0 +1,40 @@
+cmake_minimum_required(VERSION 3.8)
+project(robot_vio)
+
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wno-deprecated-copy -Wno-unused-parameter)
+endif()
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio video calib3d)
+find_package(GTSAM REQUIRED)
+find_package(yaml-cpp REQUIRED)
+# IncrementalFixedLagSmoother 在 gtsam_unstable 里，ros-humble-gtsam 没导出成 target
+find_library(GTSAM_UNSTABLE_LIB gtsam_unstable REQUIRED)
+
+add_executable(vio_node src/vio_node.cpp)
+target_include_directories(vio_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(vio_node gtsam ${GTSAM_UNSTABLE_LIB} ${OpenCV_LIBS} yaml-cpp)
+ament_target_dependencies(vio_node rclcpp nav_msgs sensor_msgs std_msgs std_srvs)
+
+install(TARGETS vio_node DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_vio_estimator test/test_estimator.cpp TIMEOUT 300)
+  target_include_directories(test_vio_estimator PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${OpenCV_INCLUDE_DIRS})
+  target_link_libraries(test_vio_estimator gtsam ${GTSAM_UNSTABLE_LIB} ${OpenCV_LIBS})
+endif()
+
+ament_package()
