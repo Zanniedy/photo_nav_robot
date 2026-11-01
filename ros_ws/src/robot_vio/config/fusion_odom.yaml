@@ -1,5 +1,5 @@
-# 自研 VIO（robot_vio/vio_node）。参数含义见 src/vio_node.cpp / estimator.hpp
-vio_node:
+# 融合里程计 fusion_odom（包 robot_vio：lio + IMU + 朝天相机因子图）。参数含义见 src/fusion_odom_node.cpp / estimator.hpp
+fusion_odom:
   ros__parameters:
     device: /dev/v4l/by-id/usb-RYS_USB_Camera_200901010001-video-index0
     width: 640

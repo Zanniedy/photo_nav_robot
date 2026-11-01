@@ -227,6 +227,7 @@ public:
 
     void set_still(bool s) { still_ = s; }
     double imu_latest() const { return imu_.empty() ? -1.0 : imu_.back().t; }
+    gtsam::Vector3 latest_gyro() const { return imu_.empty() ? gtsam::Vector3::Zero() : imu_.back().gyro; }
 
     // 每帧调用。返回 true = 这一帧当了关键帧并优化过
     bool add_frame(double t, const std::vector<Feature>& feats) {
@@ -307,6 +308,23 @@ public:
                               gtsam::noiseModel::Diagonal::Sigmas(
                                   gtsam::Vector3(p_.loop_sigma_xy, p_.loop_sigma_xy, p_.loop_sigma_yaw)))));
         update(g, gtsam::Values(), {}, k.t);
+        return true;
+    }
+
+    // 导航输出用：最新关键帧状态 + 它的时间
+    bool latest_kf(gtsam::NavState& out, double& t_kf) const {
+        if (state_ != State::kRunning || kfs_.empty() || !est_.exists(X(kfs_.back().key))) return false;
+        out = nav_of(kfs_.back().key);
+        t_kf = kfs_.back().t;
+        return true;
+    }
+    // lio 在 [t0, t1] 的平面相对运动（t0 的车体系里），t1 超出 lio 数据就截到最后一条
+    bool lio_delta(double t0, double t1, gtsam::Pose2& d, double& t_used) const {
+        if (lio_.size() < 2) return false;
+        t_used = std::min(t1, lio_.back().t);
+        gtsam::Pose2 a, b;
+        if (!lio_at(t0, a) || !lio_at(t_used, b)) return false;
+        d = a.between(b);
         return true;
     }
 

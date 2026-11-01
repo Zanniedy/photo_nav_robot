@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """录 VIO 离线调试数据：相机原始 MJPG 帧（不解码，直接存 .jpg）+ ros2 bag（IMU、激光、lio、ekf、静止标志）
-（要独占相机：先停 vio_node；开车时遥控器关掉）
+（要独占相机：先停 fusion_odom_node（pidof fusion_odom_node）；开车时遥控器关掉）
 
 输出目录：
   frames/000000.jpg ...   每帧原始 jpeg

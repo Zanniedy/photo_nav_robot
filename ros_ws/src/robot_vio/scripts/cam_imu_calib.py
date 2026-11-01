@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """相机-IMU 时间差 + 相对朝向（倾角）标定：车原地左右转几次，同时录画面和 /robot/imu 陀螺
-（要独占相机：先停 vio_node；遥控器关掉）
+（要独占相机：先停 fusion_odom_node（pidof fusion_odom_node）；遥控器关掉）
 
 每帧：KLT 跟踪 → 去畸变 → 只用旋转模型拟合相机角速度 ω_c（小角度：x' ≈ x + (−ω_z·y + ω_y)·dt …）
 时间差：|ω_c(t)| 和 |ω_imu(t + δ)| 互相关，取最大的 δ（相机时间戳 = 收到帧的时刻，不减延迟）
@@ -148,7 +148,7 @@ def main():
             best = (d, c, gi)
     d, c, gi = best
     print(f'时间差：IMU 时间 = 相机时间 {d * 1000:+.0f}ms 时最吻合（相关 {c:.3f}）'
-          f' → cam_latency ≈ {-d * 1000:.0f}ms（vio_node 里相机时间戳 = 收到时刻 − cam_latency）')
+          f' → cam_latency ≈ {-d * 1000:.0f}ms（fusion_odom_node 里相机时间戳 = 收到时刻 − cam_latency）')
     # 朝向：动的那些帧 Kabsch
     m = np.linalg.norm(gi, axis=1) > 0.15
     A, B = cam[m, 1:], gi[m]

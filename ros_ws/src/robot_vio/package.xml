@@ -14,6 +14,8 @@
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>tf2_ros</depend>
   <depend>gtsam</depend>
   <depend>libopencv-dev</depend>
   <depend>yaml-cpp</depend>

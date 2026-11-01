@@ -1,8 +1,12 @@
-// 自研里程计节点：USB 朝天相机（节点自己开，V4L2 MJPG）+ /robot/imu + /lio_odom 紧耦合 → /vio_odom
+// 融合里程计 fusion_odom（包 robot_vio）：USB 朝天相机（节点自己开，V4L2 MJPG）+ /robot/imu + /lio_odom 紧耦合 → /fusion_odom
 //   不发 TF、不进导航，先和 lio 对比（scripts/odom_align.py）
-//   /vio/state（String JSON 1Hz）：状态、特征点、关键帧、智能因子数、求解耗时、零偏
-//   /vio/tracks/compressed（5Hz，有订阅才画）：特征点 + 轨迹，网页 / rqt 看
-//   服务 /vio/reset：清空，下次静止时重新初始化
+//   /fusion/state（String JSON 1Hz）：状态、特征点、关键帧、智能因子数、求解耗时、零偏
+//   /fusion/tracks/compressed（5Hz，有订阅才画）：特征点 + 轨迹，网页 / rqt 看
+//   服务 /fusion/reset：清空，下次静止时重新初始化
+//   nav_output: true（launch_config.yaml 的 odom_source: vio）：给导航用——每帧把最新关键帧用 IMU 推到最新 IMU 时刻，
+//     发平面 odom（nav_odom_topic，frame lio_odom → base_footprint，twist 在车体系）+ 同样的 TF，代替 lio_ekf_node。
+//     VIO 重新初始化时位姿接着上次发的往下走（不跳），初始化完成前一直发最后的位姿
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -23,6 +27,7 @@
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <tf2_ros/transform_broadcaster.h>
 
 #include "estimator.hpp"
 #include "frontend.hpp"
@@ -55,9 +60,9 @@ bool load_camera_info(const std::string& path, cv::Mat& K, cv::Mat& D, int& w, i
 
 }  // namespace
 
-class VioNode : public rclcpp::Node {
+class FusionOdomNode : public rclcpp::Node {
 public:
-    VioNode() : Node("vio_node") {
+    FusionOdomNode() : Node("fusion_odom") {
         device_ = declare_parameter<std::string>("device", "/dev/v4l/by-id/usb-RYS_USB_Camera_200901010001-video-index0");
         width_ = declare_parameter<int>("width", 640);
         height_ = declare_parameter<int>("height", 480);
@@ -69,8 +74,13 @@ public:
         // 相机在 IMU 系（≈ base_link）的位姿。默认：朝正上方，画面上方 = 车头 → 光学系绕 z 转 +90°
         const auto xyz = declare_parameter<std::vector<double>>("cam_xyz", {0.0, 0.0, 0.0});
         const auto rpy = declare_parameter<std::vector<double>>("cam_rpy_deg", {0.0, 0.0, 90.0});
-        frame_id_ = declare_parameter<std::string>("frame_id", "vio_odom");
+        frame_id_ = declare_parameter<std::string>("frame_id", "fusion_odom");
         child_id_ = declare_parameter<std::string>("child_frame_id", "imu_link");
+        nav_output_ = declare_parameter<bool>("nav_output", false);
+        nav_publish_tf_ = declare_parameter<bool>("nav_publish_tf", true);
+        nav_topic_ = declare_parameter<std::string>("nav_odom_topic", "/fusion_nav_odom");
+        nav_frame_ = declare_parameter<std::string>("nav_odom_frame", "lio_odom");
+        nav_base_ = declare_parameter<std::string>("nav_base_frame", "base_footprint");
 
         vio::FrontendParams fp;
         fp.grid = declare_parameter<int>("grid", fp.grid);
@@ -133,9 +143,15 @@ public:
         frontend_ = std::make_unique<vio::Frontend>(fp, K_, D_);
         est_ = std::make_unique<vio::Estimator>(ep);
 
-        odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("/vio_odom", 10);
-        state_pub_ = create_publisher<std_msgs::msg::String>("/vio/state", 10);
-        img_pub_ = create_publisher<sensor_msgs::msg::CompressedImage>("/vio/tracks/compressed", 1);
+        odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("/fusion_odom", 10);
+        if (nav_output_) {
+            nav_pub_ = create_publisher<nav_msgs::msg::Odometry>(nav_topic_, 10);
+            if (nav_publish_tf_) tf_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+            nav_timer_ = create_wall_timer(std::chrono::milliseconds(100), [this] { nav_keepalive(); });
+            RCLCPP_INFO(get_logger(), "导航输出：%s + TF %s→%s", nav_topic_.c_str(), nav_frame_.c_str(), nav_base_.c_str());
+        }
+        state_pub_ = create_publisher<std_msgs::msg::String>("/fusion/state", 10);
+        img_pub_ = create_publisher<sensor_msgs::msg::CompressedImage>("/fusion/tracks/compressed", 1);
         imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
             "/robot/imu", rclcpp::QoS(400).best_effort(), [this](sensor_msgs::msg::Imu::SharedPtr m) {
                 // 只进队列：估计器在处理线程里优化时可能要几百 ms，不能在回调里等它的锁（会丢 IMU）
@@ -158,7 +174,7 @@ public:
                 still_ = m->data;
             });
         reset_srv_ = create_service<std_srvs::srv::Trigger>(
-            "/vio/reset", [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+            "/fusion/reset", [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                                  std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
                 reset_requested_ = true;   // 处理线程里做，前端只在那个线程用
                 res->success = true;
@@ -169,11 +185,11 @@ public:
         running_ = true;
         cam_thread_ = std::thread([this] { capture_loop(); });
         proc_thread_ = std::thread([this] { process_loop(); });
-        RCLCPP_INFO(get_logger(), "VIO：%s %dx%d@%d，fx %.1f，相机 rpy (%.0f, %.0f, %.0f)°",
+        RCLCPP_INFO(get_logger(), "融合里程计：%s %dx%d@%d，fx %.1f，相机 rpy (%.0f, %.0f, %.0f)°",
                     device_.c_str(), width_, height_, fps_, ep.fx, rpy[0], rpy[1], rpy[2]);
     }
 
-    ~VioNode() override {
+    ~FusionOdomNode() override {
         running_ = false;
         frame_cv_.notify_all();
         if (cam_thread_.joinable()) cam_thread_.join();
@@ -315,7 +331,36 @@ private:
                                     ls.last_dx, ls.last_dy, ls.last_dyaw_deg, ls.last_inliers, est_->loop_db_size());
                     }
                 }
+                // /fusion_odom（IMU 推到这一帧，3D）只在有人订阅时算；导航那路下面单独发
                 ok = est_->latest(f.t, nav, &bias);
+                if (nav_output_) {
+                    // 导航输出：最新关键帧 + lio 从关键帧到现在的相对运动（lio 帧间平滑；加速度计推 0.5s 就歪、
+                    // 下一个关键帧又拉回来，11-01 实测最大一步 25cm）。拿不到 lio 才退回 IMU 推
+                    gtsam::NavState kf;
+                    double t_kf = 0.0;
+                    if (est_->latest_kf(kf, t_kf)) {
+                        const gtsam::Vector3 wb = est_->latest_gyro() - bias.gyroscope();
+                        gtsam::Pose2 d;
+                        double t_l = 0.0;
+                        // lio 晚到 ~0.1s，t_l 可能比关键帧还早一点：相对运动是负的，照样能用
+                        if (est_->lio_delta(t_kf, f.t, d, t_l) && t_l >= t_kf - 0.5) {
+                            const double yk = kf.pose().rotation().yaw(), c = std::cos(yk), sn = std::sin(yk);
+                            const P2 v{kf.pose().x() + c * d.x() - sn * d.y(), kf.pose().y() + sn * d.x() + c * d.y(),
+                                       std::remainder(yk + d.theta(), 2 * M_PI)};
+                            const gtsam::Vector3 vb = kf.pose().rotation().unrotate(kf.v());
+                            publish_nav(t_l, v, {vb.x(), vb.y(), kf.pose().rotation().rotate(wb).z()},
+                                        est_->stats().resets);
+                        } else {
+                            gtsam::NavState nn;
+                            const double tn = est_->imu_latest();
+                            if (est_->latest(tn, nn)) {
+                                const gtsam::Vector3 vb = nn.pose().rotation().unrotate(nn.v());
+                                publish_nav(tn, {nn.pose().x(), nn.pose().y(), nn.pose().rotation().yaw()},
+                                            {vb.x(), vb.y(), nn.pose().rotation().rotate(wb).z()}, est_->stats().resets);
+                            }
+                        }
+                    }
+                }
                 std::lock_guard<std::mutex> lk2(stat_mu_);
                 cache_.es = est_->stats();
                 cache_.ls = est_->loop_stats();
@@ -332,9 +377,74 @@ private:
                 fe_stats_ = frontend_->stats();
                 ++processed_;
             }
-            if (ok) publish_odom(f.t, nav);
+            if (ok && odom_pub_->get_subscription_count() > 0) publish_odom(f.t, nav);
             maybe_publish_image(f);
         }
+    }
+
+    // 平面位姿：x y yaw
+    struct P2 { double x = 0, y = 0, yaw = 0; };
+    static P2 compose(const P2& a, const P2& b) {
+        const double c = std::cos(a.yaw), s = std::sin(a.yaw);
+        return {a.x + c * b.x - s * b.y, a.y + s * b.x + c * b.y, std::remainder(a.yaw + b.yaw, 2 * M_PI)};
+    }
+    static P2 inverse(const P2& a) {
+        const double c = std::cos(a.yaw), s = std::sin(a.yaw);
+        return {-(c * a.x + s * a.y), -(-s * a.x + c * a.y), -a.yaw};
+    }
+
+    // 调用时持有 est_mu_（只碰 nav_ 开头的成员，nav_mu_ 保护）。v：VIO 世界系平面位姿，tw：车体系 vx vy wz
+    void publish_nav(double t, const P2& v, const std::array<double, 3>& tw, long resets) {
+        std::lock_guard<std::mutex> lk(nav_mu_);
+        if (!nav_have_ || resets != nav_resets_) {
+            // 第一次 / 重新初始化之后：让新的 VIO 起点接在上次发出去的位姿上
+            nav_off_ = compose(nav_last_, inverse(v));
+            nav_resets_ = resets;
+            if (nav_have_) RCLCPP_WARN(get_logger(), "VIO 重新初始化：导航位姿从 (%.2f, %.2f) 接着走", nav_last_.x, nav_last_.y);
+            nav_have_ = true;
+        }
+        if (t <= nav_last_t_) return;   // 时间戳只往前走（TF 不收旧数据）
+        const P2 p = compose(nav_off_, v);
+        nav_last_ = p;
+        nav_last_t_ = t;
+        nav_last_v_ = tw;
+        nav_last_wall_ = now().seconds();
+        send_nav(t, p, nav_last_v_);
+    }
+
+    void send_nav(double t, const P2& p, const std::array<double, 3>& tw) {
+        nav_msgs::msg::Odometry o;
+        o.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9));
+        o.header.frame_id = nav_frame_;
+        o.child_frame_id = nav_base_;
+        o.pose.pose.position.x = p.x;
+        o.pose.pose.position.y = p.y;
+        o.pose.pose.orientation.z = std::sin(p.yaw / 2);
+        o.pose.pose.orientation.w = std::cos(p.yaw / 2);
+        o.twist.twist.linear.x = tw[0];
+        o.twist.twist.linear.y = tw[1];
+        o.twist.twist.angular.z = tw[2];
+        nav_pub_->publish(o);
+        if (tf_) {
+            geometry_msgs::msg::TransformStamped tf;
+            tf.header = o.header;
+            tf.child_frame_id = nav_base_;
+            tf.transform.translation.x = p.x;
+            tf.transform.translation.y = p.y;
+            tf.transform.rotation = o.pose.pose.orientation;
+            tf_->sendTransform(tf);
+        }
+    }
+
+    // VIO 没在出结果（等静止初始化、相机断了）：0.3s 没发过就按当前时间重发最后的位姿、速度 0，TF 不断
+    void nav_keepalive() {
+        std::lock_guard<std::mutex> lk(nav_mu_);
+        const double now_s = now().seconds();
+        if (nav_last_wall_ > 0 && now_s - nav_last_wall_ < 0.3) return;
+        nav_last_wall_ = now_s;
+        nav_last_t_ = std::max(now_s, nav_last_t_ + 1e-3);
+        nav_last_v_ = {0, 0, 0};
+        send_nav(nav_last_t_, nav_last_, nav_last_v_);
     }
 
     void publish_odom(double t, const gtsam::NavState& nav) {
@@ -441,6 +551,16 @@ private:
     }
 
     std::string device_, v4l2_ctrls_, frame_id_, child_id_;
+    bool nav_output_ = false, nav_publish_tf_ = true, nav_have_ = false;
+    std::string nav_topic_, nav_frame_, nav_base_;
+    std::mutex nav_mu_;
+    P2 nav_off_, nav_last_;
+    double nav_last_t_ = -1.0, nav_last_wall_ = -1.0;
+    std::array<double, 3> nav_last_v_{0, 0, 0};
+    long nav_resets_ = 0;
+    std::unique_ptr<tf2_ros::TransformBroadcaster> tf_;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr nav_pub_;
+    rclcpp::TimerBase::SharedPtr nav_timer_;
     int width_, height_, fps_;
     double cam_latency_;
     cv::Mat K_, D_;
@@ -474,7 +594,7 @@ private:
 
 int main(int argc, char** argv) {
     rclcpp::init(argc, argv);
-    rclcpp::spin(std::make_shared<VioNode>());
+    rclcpp::spin(std::make_shared<FusionOdomNode>());
     rclcpp::shutdown();
     return 0;
 }

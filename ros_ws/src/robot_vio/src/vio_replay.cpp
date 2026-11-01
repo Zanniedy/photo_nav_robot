@@ -1,6 +1,6 @@
-// 离线回放：record_vio_data.py 录的数据（frames/*.jpg + frames.csv + bag_to_csv.py 转的 CSV）→ 和 vio_node 同一套前端 / 后端
-//   vio_replay <数据目录> [vio.yaml] [key=value ...]
-//   参数先读 vio.yaml 的 vio_node.ros__parameters，命令行 key=value 覆盖（名字和 vio_node 参数一样）
+// 离线回放：record_vio_data.py 录的数据（frames/*.jpg + frames.csv + bag_to_csv.py 转的 CSV）→ 和 fusion_odom_node 同一套前端 / 后端
+//   vio_replay <数据目录> [fusion_odom.yaml] [key=value ...]
+//   参数先读 fusion_odom.yaml 的 fusion_odom.ros__parameters，命令行 key=value 覆盖（名字和 fusion_odom_node 参数一样）
 //   输出：<数据目录>/vio_replay.csv（每帧：t,x,y,z,yaw,speed,kf,landmarks,new_lm,vis_factors,tri_reproj,tri_err_med）
 //         每秒一行统计；结束时和 lio_ekf_odom 比（起点对齐后的终点差、路程、yaw 变化）
 #include <cstdio>
@@ -58,7 +58,7 @@ struct Params {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "用法: vio_replay <数据目录> [vio.yaml] [key=value ...]\n");
+        std::fprintf(stderr, "用法: vio_replay <数据目录> [fusion_odom.yaml] [key=value ...]\n");
         return 1;
     }
     const std::string dir = expand(argv[1]);
@@ -66,7 +66,7 @@ int main(int argc, char** argv) {
     int argi = 2;
     if (argc > 2 && std::string(argv[2]).find('=') == std::string::npos) {
         const YAML::Node y = YAML::LoadFile(expand(argv[2]));
-        for (const auto& kv : y["vio_node"]["ros__parameters"]) P.m[kv.first.as<std::string>()] = kv.second;
+        for (const auto& kv : y["fusion_odom"]["ros__parameters"]) P.m[kv.first.as<std::string>()] = kv.second;
         argi = 3;
     }
     for (int i = argi; i < argc; ++i) {
@@ -110,6 +110,7 @@ int main(int argc, char** argv) {
 #undef EP
     ep.loop.enable = P.get("loop_enable", ep.loop.enable);
     const double cam_latency = P.get("cam_latency", 0.03);
+    const int frame_skip = std::max(1, P.get("frame_skip", 1));   // 每 N 帧处理一帧（节点里跳过的帧只 grab 不解码）
     const double lio_delay = P.get("lio_delay", 0.15);   // lio 消息比扫描时间戳晚多久到（实测 odom 延迟 ~0.12s）
     std::printf("cam_latency %.3f  cam_rpy (%.1f, %.1f, %.1f)  use_lio %d  use_vision %d  acc_noise %.3f\n", cam_latency,
                 rpy[0], rpy[1], rpy[2], ep.use_lio, ep.use_vision, ep.acc_noise);
@@ -132,7 +133,9 @@ int main(int argc, char** argv) {
     gtsam::NavState first, nav;
     bool have_first = false;
     double t_first = 0;
+    long fcount = 0;
     for (const auto& fr : frames) {
+        if (fcount++ % frame_skip) continue;
         const double t_recv = fr[1];
         const double t = t_recv - cam_latency;
         // 收到这一帧时已经到了的数据：IMU（到 t_recv）、lio（扫描时间 + lio_delay ≤ t_recv）、静止标志

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """几路 odom 的 xy 是否对齐（冒烟测试）
 
-同时录 /lio_ekf_odom（参考）、/lio_odom、/fg_odom、/imu_odom、/vio_odom，Ctrl+C（或 --duration 到时）后：
+同时录 /lio_ekf_odom（参考）、/lio_odom、/fg_odom、/imu_odom、/fusion_odom，Ctrl+C（或 --duration 到时）后：
   - 每一路按参考的时间插值，起点都挪到 0
   - 拟合 2D 相似变换 参考 ≈ s·R(θ)·源 + t，正常和镜像（某个轴反了）各拟合一次，取残差小的
   - 打印：θ（源系相对参考系转了多少）、是否镜像、尺度 s、残差 RMS / 最大、路程，以及 yaw 变化的对比
@@ -23,7 +23,7 @@ import time
 import numpy as np
 
 REF = '/lio_ekf_odom'
-TOPICS = [REF, '/lio_odom', '/fg_odom', '/imu_odom', '/vio_odom']
+TOPICS = [REF, '/lio_odom', '/fg_odom', '/imu_odom', '/fusion_odom']
 
 
 def yaw_of(q):

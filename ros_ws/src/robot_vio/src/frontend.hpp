@@ -1,7 +1,7 @@
 #pragma once
 // 单目特征跟踪（不依赖 ROS）：KLT 金字塔光流 + 往返检查 + 本质矩阵 RANSAC + 网格补点（只要两个方向都有梯度的角点）
 //   格栅吊顶那种横条边缘点（λmin/λmax≈0）不要：只约束垂直于边缘的运动，还会沿边缘滑
-//   原型和 11-01 本机实测见 ros_ws/src/vio_proto/frontend.py
+//   原型和 11-01 本机实测见 robot_vio/scripts/frontend_proto.py
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
