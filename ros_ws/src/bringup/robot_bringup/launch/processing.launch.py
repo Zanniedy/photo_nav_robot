@@ -48,9 +48,21 @@ def launch_processing(context):
         return []
     calibration = load_extrinsics(LaunchConfiguration('calibration_file').perform(context))
     config = LaunchConfiguration('processing_config').perform(context)
+    backend_config = os.path.expanduser(LaunchConfiguration('backend_config').perform(context))
+    backend_mode = LaunchConfiguration('backend_mode').perform(context)
+    backend_map_path = os.path.expanduser(LaunchConfiguration('backend_map_path').perform(context))
+    publish_tf = LaunchConfiguration('publish_tf').perform(context).lower() == 'true'
+    params = [config, calibration]
+    if backend_config:
+        params.append(backend_config)
+    params.append({
+        'publish_tf': publish_tf,
+        'backend.mode': backend_mode,
+        'backend.map_path': backend_map_path,
+    })
     return [Node(
         package='zhao_lio_ros2', executable='zhao_lio_node', name='zhao_lio',
-        output='screen', parameters=[config, calibration, {'publish_tf': False}],
+        output='screen', parameters=params,
         remappings=[('/zhao_lio/odom', '/processing/odometry'),
                     ('/zhao_lio/path', '/processing/path'),
                     ('/zhao_lio/cloud_world', '/processing/cloud_world')])]
@@ -62,5 +74,13 @@ def generate_launch_description():
         DeclareLaunchArgument('enabled', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('calibration_file', default_value=os.path.join(share, 'config', 'extrinsics.example.yaml')),
         DeclareLaunchArgument('processing_config', default_value=os.path.join(share, 'config', 'zhao_lio.yaml')),
+        DeclareLaunchArgument('backend_config',
+                              default_value=os.path.join(get_package_share_directory('zhao_lio_ros2'),
+                                                         'config', 'backend.yaml')),
+        DeclareLaunchArgument('backend_mode', default_value='',
+                              description='mapping | localization | 空字符串关闭后端'),
+        DeclareLaunchArgument('backend_map_path', default_value='',
+                              description='3D 地图包目录或 PCD 路径'),
+        DeclareLaunchArgument('publish_tf', default_value='false', choices=['true', 'false']),
         OpaqueFunction(function=launch_processing),
     ])

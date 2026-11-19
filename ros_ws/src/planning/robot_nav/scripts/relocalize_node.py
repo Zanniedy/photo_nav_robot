@@ -126,6 +126,7 @@ class RelocalizeNode(Node):
         self.declare_parameter('max_scan_age', 1.0)          # s
         self.declare_parameter('full_yaw_fallback', True)
         self.declare_parameter('pose_topic', '/amcl_pose')   # ~/relocalize 服务用作初值的当前位姿
+        self.declare_parameter('map_topic', '/map')
 
         self.base_frame = self.get_parameter('base_frame').value
         self.field = None
@@ -139,7 +140,8 @@ class RelocalizeNode(Node):
         map_qos = QoSProfile(depth=1,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              reliability=ReliabilityPolicy.RELIABLE)
-        self.create_subscription(OccupancyGrid, '/map', self.on_map, map_qos)
+        self.create_subscription(OccupancyGrid, self.get_parameter('map_topic').value,
+                                 self.on_map, map_qos)
         self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
         self.create_subscription(PoseWithCovarianceStamped, '/initialpose_rough', self.on_rough, 10)
         self.create_subscription(PoseWithCovarianceStamped,
@@ -147,7 +149,9 @@ class RelocalizeNode(Node):
         self.pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
         self.create_service(Trigger, '~/relocalize', self.on_trigger)
 
-        self.get_logger().info('等待 /map 和 /scan；RViz 2D Pose Estimate 应发到 /initialpose_rough')
+        self.get_logger().info(
+            f"等待 {self.get_parameter('map_topic').value} 和 /scan；"
+            'RViz 2D Pose Estimate 应发到 /initialpose_rough')
 
     def on_map(self, msg):
         info = msg.info

@@ -1327,6 +1327,60 @@ web/
 - 本机跑 Python 单测用 `/usr/bin/python3`：conda 环境里 cv2 和 numpy 2 不兼容
 - 机器人上 `pkill -f person_tracker` 会把 ssh 自己杀掉，用 `pgrep -f lib/person_locator/person_tracker` 拿 PID 再 kill
 
+### 2026-11-19 真机 3D 重定位与导航安全链路
+
+当前真机主链路是：**初始 LOST → Zhao-LIO 3D ScanContext 找候选 → 3D 点到面配准验证 → 放行 Nav2 goal → 低速移动**。真机不使用 `map_localizer_node`、`relocalize_node.py`、AMCL 或 2D scan-to-map 做定位。
+
+已落地：
+
+- `zhao_lio_backend` 在 localization 模式加载 `keyframes.txt`、`clouds.bin`、`map.pcd`，用重力对齐的 3D ScanContext 进行全局候选检索。
+- 候选不是最终位姿；每个候选都会进入三维鲁棒点到面配准，检查 6DoF 可观性、内点比例、RMSE 和候选歧义，失败保持 `LOST`。
+- `zhao_lio_ros2` 仅在后端状态可信时发布 `map → lio_odom`、3D backend pose 和 path；`INITIALIZING`、`LOST`、`SUSPECT` 不广播占位 TF。
+- `localization_gate_node.py` 订阅 `/zhao_lio/backend/state`，只在 `NORMAL`/`OBS_DEGRADED` 时启动或恢复 Nav2，并把定位丢失、状态超时、速度命令超时统一变成零速度。
+- `nav2.launch.py` 的 `backend3d` 模式只把二维 `map_server` 地图用于 Nav2 规划代价地图；它不参与初始位姿、ScanContext 检索或 3D 配准。
+- `real_navigation.launch.py` 已固定使用 `backend3d`，不会启动 2D localizer；旧 2D 节点仅保留给历史回放对照。
+
+外部算法目录的使用边界：
+
+- `/home/lsy/cs_project/open_source/scancontext` 用作 ScanContext 算法参考；当前工程内已有不依赖外部运行时的 C++ 实现，避免把上游 CC BY-NC-SA 源码直接混入 GPL 工程。
+- `/home/lsy/cs_project/open_source/TEASER-plusplus` 暂未接入真机主链路。TEASER++ 需要可靠的点对应关系，不能把两个无对应关系的点云直接当 ICP 使用；当前由 ScanContext 提供候选、Zhao-LIO 3D 点到面配准完成验证，先保证能编译和实时运行。
+
+真机启动前必须确认急停、遥控器接管和底盘周围无障碍，并替换真实外参、驱动配置和 3D 地图包：
+
+```bash
+source /opt/ros/humble/setup.bash
+source ros_ws/install/setup.bash
+export ROS_DOMAIN_ID=186
+export ROS_LOCALHOST_ONLY=1
+
+ros2 launch robot_nav real_navigation.launch.py \
+  map:=/home/lsy/cs_project/robot/ros_ws/src/planning/robot_nav/maps/map_20261012_112835.yaml \
+  calibration_file:=/path/to/valid_extrinsics.yaml \
+  driver_config:=/path/to/mid70.json \
+  backend_map_path:=/path/to/zhao_lio_map_package \
+  launch_rviz:=true
+```
+
+`backend_map_path` 必须是包含以下文件的目录：
+
+```text
+keyframes.txt
+clouds.bin
+map.pcd
+```
+
+验证顺序：
+
+1. 启动后检查 `/zhao_lio/backend/state` 先为 `INITIALIZING` 或 `LOST`，`/localization_gate/status` 的 `nav_ready` 为 `false`，确认 `/cmd_vel` 为零。
+2. 不需要在 RViz 点 `2D Pose Estimate`。机器人采集到首个完整 3D 关键帧后，后端自动执行 ScanContext 候选和三维配准。
+3. 只有 `/zhao_lio/backend/state` 变为 `NORMAL trusted` 或 `OBS_DEGRADED trusted` 且闸门 `nav_ready=true` 后，Nav2 才允许接受 goal。
+4. 第一轮只发 0.5~1m 的近距离 goal，确认底盘低速、急停、取消 goal 和定位丢失停车，再扩大测试范围。
+5. 定位丢失时应看到状态回到 `LOST untrusted`、闸门输出零速、Nav2 被暂停；恢复后使用 `RESUME`，不重复 configure。
+
+回放验证也使用同一套 3D backend localization，不能同时启动旧的 AMCL、2D localizer、TopoPlanner 或另一套底盘速度链路。二维地图可以继续存在，但只作为 Nav2 的规划输入。
+
+本机验证：`robot_bringup`、`zhao_lio_backend`、`zhao_lio_ros2`、`robot_nav` 在独立临时构建空间定向构建通过；后端 2 个测试和 `robot_nav` 6 个测试共 8 个测试全部通过。原工作区因历史分层迁移残留旧 CMake cache，未覆盖原有 build 目录。
+
 ## 遗留 / 以后可做
 
 - 雷达点云稀少时 ICP 退化、里程计漂移（老问题，未处理）

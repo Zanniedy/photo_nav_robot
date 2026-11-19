@@ -58,11 +58,13 @@ public:
         : Node("map_localizer_node", opts)
     {
         map_frame_  = declare_parameter<std::string>("map_frame", "map");
+        map_topic_  = declare_parameter<std::string>("map_topic", "/map");
         odom_frame_ = declare_parameter<std::string>("odom_frame", "lio_odom");
         base_frame_ = declare_parameter<std::string>("base_frame", "base_footprint");
         tf_rate_    = declare_parameter<double>("tf_rate", 20.0);
         tf_future_  = declare_parameter<double>("tf_future", 0.2);    // s
         max_points_ = declare_parameter<int>("max_points", 360);
+        require_initial_pose_ = declare_parameter<bool>("require_initial_pose", true);
         // 10-26 现场正常跟踪内点率 0.42~0.58：0.5 太紧，动起来就连续被拒
         min_inlier_ = declare_parameter<double>("min_inlier_ratio", 0.4);
         max_corr_t_ = declare_parameter<double>("max_correction_trans", 0.3);   // m/帧
@@ -98,12 +100,16 @@ public:
             if (!radii.empty()) sp_.radii = radii;
         }
         {
-            // 未收到 /initialpose 前假定从这里出发（与 AMCL set_initial_pose 同义）
-            Pose2 init{declare_parameter<double>("initial_pose_x", 0.0),
-                       declare_parameter<double>("initial_pose_y", 0.0),
-                       declare_parameter<double>("initial_pose_yaw", 0.0)};
-            pending_init_ = init;
-            has_pending_init_ = true;
+            // 真机默认必须先经过 /initialpose 重定位，不能把 (0, 0, 0) 当成有效定位。
+            const Pose2 init{declare_parameter<double>("initial_pose_x", 0.0),
+                             declare_parameter<double>("initial_pose_y", 0.0),
+                             declare_parameter<double>("initial_pose_yaw", 0.0)};
+            if (!require_initial_pose_) {
+                pending_init_ = init;
+                has_pending_init_ = true;
+                state_ = "tracking";
+                state_why_ = "参数 initial_pose";
+            }
         }
 
         tf_buffer_   = std::make_unique<tf2_ros::Buffer>(get_clock());
@@ -111,7 +117,7 @@ public:
         tf_pub_      = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
         auto map_qos = rclcpp::QoS(1).transient_local().reliable();
-        map_sub_ = create_subscription<nav_msgs::msg::OccupancyGrid>("/map", map_qos,
+        map_sub_ = create_subscription<nav_msgs::msg::OccupancyGrid>(map_topic_, map_qos,
             [this](nav_msgs::msg::OccupancyGrid::SharedPtr m) { on_map(*m); });
         scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>("/scan", rclcpp::SensorDataQoS(),
             [this](sensor_msgs::msg::LaserScan::SharedPtr s) {
@@ -130,6 +136,7 @@ public:
                 pending_init_ = {p.position.x, p.position.y, yaw_of(p.orientation)};
                 has_pending_init_ = true;
                 force_recover_ = false;
+                RCLCPP_INFO(get_logger(), "进入 relocalizing，等待当前帧匹配验证");
                 RCLCPP_INFO(get_logger(), "收到初始位姿 (%.2f, %.2f, %.1f°)",
                             pending_init_.x, pending_init_.y, pending_init_.yaw * 180 / M_PI);
             });
@@ -150,7 +157,8 @@ public:
 
         running_ = true;
         worker_  = std::thread(&MapLocalizerNode::worker_loop, this);
-        RCLCPP_INFO(get_logger(), "等待 /map；map→%s 由本节点发布（不要同时启动 AMCL）", odom_frame_.c_str());
+        RCLCPP_INFO(get_logger(), "等待 %s；map→%s 由本节点发布（不要同时启动 AMCL）",
+                    map_topic_.c_str(), odom_frame_.c_str());
     }
 
     ~MapLocalizerNode() override {
@@ -255,7 +263,6 @@ private:
                 T_map_odom = T_map_odom_;
             }
         }
-        if (from_init) set_state("tracking", "收到初始位姿");
         if (force_recover_.exchange(false) && !from_init) {
             rejects_ = lost_after_;
             set_state("recovering", "手动重定位");
@@ -270,6 +277,9 @@ private:
         const double dt = std::hypot(r.pose.x - pred.x, r.pose.y - pred.y);
         const double dr = std::abs(wrap_angle(r.pose.yaw - pred.yaw));
         bool accept = r.inlier_ratio >= min_inlier_ && dt <= max_corr_t_ && dr <= max_corr_r_;
+        if (from_init && accept) {
+            set_state("tracking", "初始位姿匹配通过，内点率 " + fmt(r.inlier_ratio));
+        }
         // 恢复中：普通匹配要达到恢复门限才算回来；否则走外扩搜索
         Pose2 recovered;
         double rec_score = 0.0;
@@ -300,7 +310,11 @@ private:
             ++rejects_;
             reject_inl_sum_ += r.inlier_ratio;
             const double mean_inl = reject_inl_sum_ / rejects_;
-            if (rejects_ >= lost_after_ && state_ == "tracking" && mean_inl >= lost_score_) {
+            if (from_init) {
+                rejects_ = 0;
+                reject_inl_sum_ = 0.0;
+                set_state("lost", "初始位姿匹配未通过，内点率 " + fmt(r.inlier_ratio));
+            } else if (rejects_ >= lost_after_ && state_ == "tracking" && mean_inl >= lost_score_) {
                 // 内点率还行，只是修正量超限：不算丢，重新数（避免一直累积到很大）
                 rejects_ = 0;
                 reject_inl_sum_ = 0.0;
@@ -326,12 +340,13 @@ private:
         score_ = inlier;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
-            if (!has_pending_init_) {   // 处理期间来了新初值则以新初值为准
+            if (!has_pending_init_ && (accept || !from_init)) {   // 初始匹配失败时禁止首次发布 map→odom
                 T_map_odom_ = T_map_odom;
                 tf_valid_ = true;
             }
             if (from_init && !accept)
-                RCLCPP_WARN(get_logger(), "初始位姿处匹配失败（内点率 %.2f），先按初值走", inlier);
+                RCLCPP_WARN(get_logger(), "初始位姿处匹配失败（内点率 %.2f），保持 LOST，不发布 map→%s",
+                            inlier, odom_frame_.c_str());
         }
 
         std_msgs::msg::Float32 score;
@@ -428,8 +443,9 @@ private:
         tf_pub_->sendTransform(tf);
     }
 
-    std::string map_frame_, odom_frame_, base_frame_;
+    std::string map_frame_, map_topic_, odom_frame_, base_frame_;
     double tf_rate_, tf_future_, min_inlier_, max_corr_t_, max_corr_r_, max_dist_;
+    bool require_initial_pose_{true};
     int64_t max_points_, lost_after_;
     MatchParams mp_;
 
@@ -455,7 +471,7 @@ private:
     double recover_score_{0.5}, recover_interval_{1.0}, agree_t_{0.3}, agree_r_{0.17}, lost_score_{0.3};
     double reject_inl_sum_{0.0};                   // 仅 worker 线程
     std::mutex  fsm_mtx_;
-    std::string state_{"tracking"}, state_why_{"启动"};
+    std::string state_{"lost"}, state_why_{"等待初始位姿"};
     std::atomic<bool> force_recover_{false};
     Pose2  last_good_, cand_;            // cand_：外扩搜索待确认的 map→odom
     bool   has_good_{false};

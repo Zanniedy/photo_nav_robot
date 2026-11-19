@@ -131,6 +131,15 @@ class BackendRunner {
 
   void publish(double t, const zhao_lio_backend::BackendOutput& out) {
     const rclcpp::Time stamp(static_cast<int64_t>(t * 1e9));
+    if (!state_published_ || out.state != last_state_) {
+      std_msgs::msg::String s;
+      s.data = std::string(zhao_lio_backend::to_string(out.state)) + (out.trusted ? " trusted" : " untrusted");
+      pub_state_->publish(s);
+      last_state_ = out.state;
+      state_published_ = true;
+    }
+    if (!out.trusted) return;  // pose output is frozen at the last trusted value
+
     geometry_msgs::msg::TransformStamped tf;
     tf.header.stamp = stamp;
     tf.header.frame_id = cfg_.map_frame;
@@ -142,13 +151,6 @@ class BackendRunner {
     tf.transform.rotation.x = q.x(); tf.transform.rotation.y = q.y(); tf.transform.rotation.z = q.z(); tf.transform.rotation.w = q.w();
     tf_->sendTransform(tf);
 
-    if (out.state != last_state_) {
-      std_msgs::msg::String s;
-      s.data = std::string(zhao_lio_backend::to_string(out.state)) + (out.trusted ? " trusted" : " untrusted");
-      pub_state_->publish(s);
-      last_state_ = out.state;
-    }
-    if (!out.trusted) return;  // pose output is frozen at the last trusted value
     geometry_msgs::msg::PoseStamped ps;
     ps.header.stamp = stamp;
     ps.header.frame_id = cfg_.map_frame;
@@ -176,6 +178,7 @@ class BackendRunner {
   std::thread worker_;
   std::ofstream traj_;
   zhao_lio_backend::State last_state_ = zhao_lio_backend::State::kInitializing;
+  bool state_published_ = false;
   nav_msgs::msg::Path path_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pub_pose_;

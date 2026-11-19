@@ -12,6 +12,7 @@ def launch_nodes(context):
     config = LaunchConfiguration('input_config').perform(context)
     start_lidar = LaunchConfiguration('start_lidar').perform(context).lower() == 'true'
     start_bridge = LaunchConfiguration('start_bridge').perform(context).lower() == 'true'
+    drive_cmd_vel = LaunchConfiguration('drive_cmd_vel').perform(context)
     nodes = []
     if start_lidar:
         driver_config = os.path.expanduser(LaunchConfiguration('driver_config').perform(context))
@@ -39,7 +40,7 @@ def launch_nodes(context):
         nodes.append(Node(
             package='robot_bridge', executable='robot_bridge_node', output='screen',
             parameters=[{'config_path': bridge_config, 'use_sim_time': False}],
-            remappings=[('cmd_vel', '/mid70/disabled_cmd_vel')]))
+            remappings=[('cmd_vel', drive_cmd_vel)]))
     nodes.extend([
         Node(package='robot_input', executable='input_node', name='robot_input',
              output='screen', parameters=[config]),
@@ -57,5 +58,7 @@ def generate_launch_description():
         DeclareLaunchArgument('start_lidar', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('start_bridge', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('confirm_chassis_io', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('drive_cmd_vel', default_value='/mid70/disabled_cmd_vel',
+                              description='底盘实际接收的速度话题；默认禁用，真机安全模式使用 /cmd_vel'),
         OpaqueFunction(function=launch_nodes),
     ])

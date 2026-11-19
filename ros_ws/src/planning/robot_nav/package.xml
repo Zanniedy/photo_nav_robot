@@ -36,6 +36,8 @@
   <exec_depend>nav2_velocity_smoother</exec_depend>
   <exec_depend>nav2_waypoint_follower</exec_depend>
   <exec_depend>rviz2</exec_depend>
+  <exec_depend>robot_bringup</exec_depend>
+  <exec_depend>zhao_lio_ros2</exec_depend>
   <depend>std_srvs</depend>
   <depend>gtsam</depend>
   <exec_depend>python3-numpy</exec_depend>

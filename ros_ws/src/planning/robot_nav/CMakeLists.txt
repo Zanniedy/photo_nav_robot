@@ -148,7 +148,7 @@ install(TARGETS pcd_map_node pcd_map_server_node lio_slam_node odom_path_node li
 )
 
 install(PROGRAMS scripts/relocalize_node.py scripts/pointcloud_to_laserscan_direct.py
-  scripts/compute_path_to_goal.py
+  scripts/compute_path_to_goal.py scripts/localization_gate_node.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
