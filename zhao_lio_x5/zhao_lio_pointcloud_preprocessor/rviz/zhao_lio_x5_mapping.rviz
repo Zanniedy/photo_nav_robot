@@ -12,7 +12,7 @@ Visualization Manager:
       Color: 160; 160; 164
     - Class: rviz_default_plugins/PointCloud2
       Name: Raw input cloud
-      Enabled: true
+      Enabled: false
       Topic:
         Value: /input/lidar
         Depth: 5
@@ -39,8 +39,31 @@ Visualization Manager:
       Color: 0; 255; 120
       Use Fixed Frame: true
     - Class: rviz_default_plugins/PointCloud2
-      Name: Current optimized scan in map
+      Name: Removed dynamic points - red
       Enabled: true
+      Topic:
+        Value: /zhao_lio_x5/points/dynamic
+        Depth: 5
+        Reliability Policy: Best Effort
+        History Policy: Keep Last
+      Decay Time: 0.5
+      Style: Points
+      Size (Pixels): 5
+      Color Transformer: FlatColor
+      Color: 255; 40; 40
+      Use Fixed Frame: true
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Motion clusters - ID speed state
+      Enabled: true
+      Topic:
+        Value: /zhao_lio_x5/dynamic_filter/clusters
+        Depth: 1
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Current optimized scan in map
+      Enabled: false
       Topic:
         Value: /zhao_lio/cloud_world
         Depth: 5
@@ -54,7 +77,7 @@ Visualization Manager:
       Use Fixed Frame: true
     - Class: rviz_default_plugins/PointCloud2
       Name: Accumulated map
-      Enabled: true
+      Enabled: false
       Topic:
         Value: /zhao_lio/map
         Depth: 5

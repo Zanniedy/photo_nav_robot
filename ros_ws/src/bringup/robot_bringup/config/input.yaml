@@ -1,0 +1,23 @@
+robot_input:
+  ros__parameters:
+    use_sim_time: false
+    imu_topic: /robot/imu
+    lidar_topic: /sensors/raw/lidar
+    imu_output: /input/imu
+    lidar_output: /input/lidar
+    lidar_format: livox_custom
+    livox_message_type: livox_interfaces/msg/CustomMsg
+    imu_frame: imu_link
+    lidar_frame: mid70_link
+    imu_time_mode: preserve
+    lidar_time_mode: host_anchor
+    imu_time_offset_sec: 0.0
+    lidar_time_offset_sec: 0.0
+    max_age_sec: 0.5
+    max_future_sec: 0.1
+    clock_jump_sec: 0.25
+    max_scan_duration_sec: 0.2
+    stale_timeout_sec: 1.0
+    imu_queue_depth: 200
+    lidar_queue_depth: 10
+    max_points: 100000

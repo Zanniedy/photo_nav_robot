@@ -1,0 +1,47 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Map
+      Name: MapConversion UGV map
+      Topic:
+        Value: /mapUGV
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+      Value: true
+      Alpha: 0.9
+    - Class: rviz_default_plugins/Map
+      Name: MapConversion UAV/free-space map
+      Topic:
+        Value: /mapUAV
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+      Value: false
+      Alpha: 0.5
+    - Class: rviz_default_plugins/PointCloud2
+      Name: LIO accumulated point cloud
+      Topic:
+        Value: /zhao_lio/map
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+      Style: Points
+      Size (m): 0.03
+      Value: false
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Value: false
+  Global Options:
+    Fixed Frame: lio_odom
+    Background Color: 30; 30; 30
+    Frame Rate: 30
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Scale: 50
+      X: 0
+      Y: 0

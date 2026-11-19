@@ -1,0 +1,7 @@
+<library path="mid70_slice_map_panel">
+  <class name="mid70_slice_map/SlicePanel"
+         type="mid70_slice_map::SlicePanel"
+         base_class_type="rviz_common::Panel">
+    <description>Adjust the Z slice height used to build the MID-70 occupancy grid.</description>
+  </class>
+</library>

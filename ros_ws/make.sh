@@ -37,7 +37,7 @@ _apt_install libboost-system-dev
 
 # ── 3. 构建 ───────────────────────────────────────────────────────────────────
 echo "[1/2] Building..."
-if ! colcon build \
+if ! colcon --log-base log_mid70 build --build-base build_mid70 --install-base install_mid70 \
         --cmake-force-configure \
         --packages-ignore face_openvio_detector face_detector serial_test \
         --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -Wno-dev \
@@ -48,11 +48,11 @@ fi
 
 # ── 4. 合并 compile_commands.json（供 clangd） ─────────────────────────────────
 echo "[2/2] Merging compile_commands.json..."
-find "$WORKSPACE_DIR/build" -name "compile_commands.json" \
+find "$WORKSPACE_DIR/build_mid70" -name "compile_commands.json" \
     | xargs jq -s 'add // []' > "$WORKSPACE_DIR/compile_commands.json" 2>/dev/null || true
 
 # ── 5. source workspace ────────────────────────────────────────────────────────
-source "$WORKSPACE_DIR/install/setup.bash"
+source "$WORKSPACE_DIR/install_mid70/setup.bash"
 
 echo ""
 echo "Done."

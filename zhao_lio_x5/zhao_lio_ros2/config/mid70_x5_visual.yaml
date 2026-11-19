@@ -5,7 +5,7 @@
     imu_topic: /input/imu
     lidar_type: pointcloud2
     odom_frame: lio_odom
-    body_frame: mid70_link
+    body_frame: imu_link
     publish_tf: true
     traj_path: ""
     timing_csv: ""
@@ -36,13 +36,13 @@
     bg_cov: 0.0001
     ba_cov: 0.0001
     gravity_norm: 9.81
-    acc_norm: 1.0
+    acc_norm: 9.81
     check_satu: true
     satu_gyro: 35.0
     satu_acc: 3.0
     imu_init_num: 100
     extrinsic_est_en: false
-    extrinsic_T: [0.0, 0.0, 0.0]
-    extrinsic_R: [1.0, 0.0, 0.0,
-                  0.0, 1.0, 0.0,
-                  0.0, 0.0, 1.0]
+    extrinsic_T: [-0.12199175, 0.08788337, 1.19891390]
+    extrinsic_R: [0.999886834, -0.001003623, 0.015010403,
+                  0.000152232, 0.998396131, 0.056613970,
+                  -0.015043148, -0.056605278, 0.998283300]

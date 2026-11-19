@@ -1,0 +1,10 @@
+calibration:
+  valid: false
+  parent_frame: imu_link
+  child_frame: mid70_link
+  convention: p_imu = R_imu_lidar * p_lidar + t_imu_lidar
+  translation_m: [0.0, 0.0, 0.0]
+  quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]
+  method: uncalibrated_placeholder
+  dataset: ''
+  imu_to_base_required: true

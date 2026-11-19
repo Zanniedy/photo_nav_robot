@@ -2,6 +2,22 @@
 ros_ws/build/
 ros_ws/install/
 ros_ws/log/
+ros_ws/build_mid70/
+ros_ws/install_mid70/
+ros_ws/log_mid70/
+build_dynablox/
+install_dynablox/
+log_dynablox/
+build_*/
+install_*/
+log_*/
+experiments/
+:memory:.ses
+frames_*.gv
+frames_*.pdf
+log/
+.pytest_cache/
+**/node_modules/
 
 # CMake
 CMakeCache.txt

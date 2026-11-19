@@ -4,7 +4,7 @@
 # 用 env -i 剥掉 conda 环境，避免 libtinfo/OpenSSL 冲突
 
 WORKSPACE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RVIZ_CFG="$WORKSPACE_DIR/src/robot_nav/config/nav2.rviz"
+RVIZ_CFG="$WORKSPACE_DIR/src/planning/robot_nav/config/nav2.rviz"
 
 exec env -i HOME="$HOME" DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \
     WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \

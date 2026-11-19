@@ -1,0 +1,122 @@
+# MAX_NAV_ROBOT 后端配置（可用环境变量 ROBOT_UI_CONFIG 指向另一份，比如仿真）
+port: 8000
+ros_domain_id: 0
+ros2_setup: "/opt/ros/humble/setup.bash"
+workspace_setup: "~/max_robot/ros_ws/install_mid70/setup.bash"
+log_buffer_size: 2000
+
+# 登录。网页、REST、rosbridge（经后端 /ros 代理）都要登录后才能用
+auth:
+  username: "max_robot"
+  password: "max_robot"        # 部署前改掉
+  session_hours: 72
+
+# 地图搜索目录：递归查找含 image: 字段的 .yaml（最多 3 层）。新建的地图保存到第一个目录
+map_dirs:
+  - "~/max_robot/maps"
+  - "~/max_robot/ros_ws/src/planning/robot_nav/maps"
+
+# 运行时状态（默认地图、各地图的初始位姿），网页上改了会写回这里
+state_file: "~/max_robot/robot_ui_state.json"
+# 巡逻路线参数文件：按点位名写路线，后端启动和每次起导航时同步进地图（只生成路线，不自动巡逻），格式见 patrol.example.yaml
+patrol_file: "~/max_robot/patrol.yaml"
+
+# 每张地图的绘图标注和命名点位（web 和 ROS points_server 共用）
+annotations_dir: "~/max_robot/annotations"
+
+# 网页相机「拍照」存的照片（camera_node 写入，要和 camera.yaml 的 capture_dir 一致）
+captures_dir: "~/max_robot/captures"
+
+# 机器人身份：robot_id、显示名、/api/v1 的 token。每台机器人一份，不进仓库（rsync 会覆盖本文件）
+robot_file: "~/max_robot/robot.yaml"
+
+# 任务层（/api/v1/tasks）
+tasks:
+  default_speed: 0.18     # 估算剩余时间用，和 nav2 vx_max 一致
+  guide_speed: 0.15       # guide 默认限速 m/s
+  min_score: 0.0          # 定位分数门限，0 = 不检查；上车看过 /localizer/score 正常值后再定
+  wait_on_person: false   # 巡航中发现人自动停下等待（人员检测实测通过后再开）
+  person_distance: 3.0    # 多近的人算「发现」
+  wait_timeout: 120       # 等待多久没人 resume 就自动继续，0 = 一直等
+  person_cooldown: 30     # resume 后多少秒内不再因为发现人停下
+
+# 巡逻中遇到人（greeter.py）：看到人脸且 <= detect_distance → 暂停巡逻、走向人（search）
+#   → 跟踪距离 <= greet_distance（近处人脸拍不全，按激光+跟踪的距离算）→ LED 显示 text（greet）
+#   → hold 秒后换回眼睛、继续巡逻。要 led、person、nav 进程在跑
+greet:
+  enabled: true
+  only_patrol: true       # false = 不巡逻也触发（调试用）
+  text: "hello i am max"
+  detect_distance: 5.0    # 看到人脸、这么近以内才进 search m
+  greet_distance: 2.0     # 走到离人这么近打招呼 m
+  approach_distance: 1.5  # /person/approach 停在离人多远 m（要小于 greet_distance）
+  search_timeout: 40      # search 最长 s
+  lost_timeout: 3         # search 中锁定的目标丢了多久放弃 s
+  lock_timeout: 8         # 开始走向人后多久还没锁定目标就放弃 s（person_tracker 自己找 5s）
+  hold: 10                # 打完招呼等待多久再继续巡逻 s（这段时间屏显示 text）
+  cooldown: 3             # 结束后多久内不再触发 s（同一个人按轨迹 id 只打一次，这里只防连着停）
+  voice: greet            # 打招呼时同时播的语音（web/voice/greet_<lang>.wav），"" = 不播
+
+# 巡逻中定位丢失（mission.py）：滴滴提示 + 原地转圈让 map_localizer 边转边搜
+lost:
+  beep: beep              # web/voice/beep.wav，"" = 不播
+  beep_interval: 10       # 恢复前每多少 s 滴一次
+  turn_speed: 0.4         # 原地转速 rad/s
+  turns: 1                # 转几圈，0 = 不转；转完还没恢复就停着等人给初始位姿
+
+# 固定话语播放（voice.py）：wav 在本机用 web/voice/gen_voice.py（piper）预先合成，机器人上只播放
+voice:
+  enabled: true
+  lang: en                # zh / en
+  player: paplay          # 走 PulseAudio；也可以 "aplay -q"
+  # USB 声卡 HECATE G1200，按 by-id 绑定（/dev/snd/by-id/usb-_HECATE_G1200-00 → PulseAudio sink 名），换 USB 口不变
+  # 空 = 默认输出；换 aplay 时填 plughw:CARD=G1200
+  device: alsa_output.usb-_HECATE_G1200-00.analog-stereo
+  volume: 100             # 播放前把这个 sink 的音量设成多少 %（10-26 发现被调到 20%）；-1 = 不动
+
+# 后端启动时自动拉起的进程；若 state_file 里设置了默认地图，base 起来后会直接进导航
+#   points: 点位 ROS 服务 /points/*（依赖 robot_interfaces 已编译）
+#   camera: 前置相机（person_locator 已编译）
+#   led / person: LED 屏 + 人脸检测，巡逻遇人打招呼要用；person 常驻约占 1 个核（检测 + 人脸）
+autostart: [rosbridge, base, points, camera, led, person]
+
+# 各进程的启动命令（bash 执行，已 source ROS 环境）
+#   rosbridge: 只监听本机，外部经后端 /ros 代理（带登录校验）访问
+#   base:  底盘 + 雷达 + lio + ekf + 静态TF（不含 slam_toolbox）
+#   slam:  slam_toolbox 建图，叠在 base 上
+#   nav:   map_server + 定位 + nav2，叠在 base 上；{map} 替换为地图 yaml 绝对路径
+#   camera: USB 相机，发 /camera/image_raw/compressed、/camera/preview/compressed、/camera/camera_info
+#   calib:  棋盘格在线标定，网页相机窗口里操作，结果写 ~/max_robot/calib/camera_info.yaml
+#   led:    蓝牙 LED 软屏（led_display），平时显示眼睛，巡逻中看到人显示 greet.text
+#   person: 人员跟踪 + 人脸检测 + /person/approach（走到人面前）；检测只要 camera，跟踪和走过去要导航在跑
+processes:
+  rosbridge: "ros2 launch rosbridge_server rosbridge_websocket_launch.xml address:=127.0.0.1 port:=9090"
+  base: "ros2 launch robot_nav robot.launch.py slam:=false"
+  slam: >-
+    ros2 run slam_toolbox async_slam_toolbox_node --ros-args
+    --params-file $(ros2 pkg prefix robot_nav)/share/robot_nav/config/slam_toolbox.yaml
+    -p use_sim_time:=false
+  nav: "ros2 launch robot_nav nav2.launch.py use_sim_time:=false launch_rviz:=false map:={map}"
+  points: "python3 {web}/ros_nodes/points_server.py"
+  camera: >-
+    ros2 run person_locator camera_node --ros-args
+    --params-file $(ros2 pkg prefix person_locator)/share/person_locator/config/camera.yaml
+  calib: >-
+    ros2 run person_locator calib_node --ros-args
+    --params-file $(ros2 pkg prefix person_locator)/share/person_locator/config/camera.yaml
+  led: >-
+    ros2 run led_display led_node --ros-args
+    --params-file $(ros2 pkg prefix led_display)/share/led_display/config/led.yaml
+  person: >-
+    ros2 run person_locator person_tracker --ros-args
+    --params-file $(ros2 pkg prefix person_locator)/share/person_locator/config/person_tracker.yaml
+
+# 后端代理的 rosbridge 地址
+rosbridge_url: "ws://127.0.0.1:9090"
+
+# 自检用的设备（by-id，不随插拔顺序变化）
+serial_devices:
+  bridge: "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
+  lidar: "/dev/serial/by-id/usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_bc333ee39c31f1119715925f30d20014-if00-port0"
+  camera: "/dev/v4l/by-id/usb-AX_USB2.0_AX_USB2.0-video-index0"
+  speaker: "/dev/snd/by-id/usb-_HECATE_G1200-00"     # 打招呼的 USB 声卡，和 voice.device 是同一个"

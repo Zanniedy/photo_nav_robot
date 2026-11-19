@@ -1,0 +1,5 @@
+<library path="robot_topo_planner">
+  <class name="robot_topo_planner/TopoPlanner" type="robot_topo::TopoPlanner" base_class_type="nav2_core::GlobalPlanner">
+    <description>Cached free-space skeleton graph with bounded endpoint connections and live costmap collision checks.</description>
+  </class>
+</library>

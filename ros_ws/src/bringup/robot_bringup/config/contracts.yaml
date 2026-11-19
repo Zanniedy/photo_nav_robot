@@ -1,0 +1,26 @@
+version: 1
+input:
+  implemented: true
+  imu: {topic: /input/imu, type: sensor_msgs/msg/Imu, frame: imu_link}
+  lidar: {topic: /input/lidar, type: sensor_msgs/msg/PointCloud2, frame: mid70_link}
+  status: {topic: /input/status, type: diagnostic_msgs/msg/DiagnosticArray}
+processing:
+  implemented: configured_not_validated
+  algorithm: zhao_lio
+  enabled_by_default: false
+  requires_calibrated_extrinsics: true
+  odometry: {topic: /processing/odometry, type: nav_msgs/msg/Odometry}
+  status: {topic: /processing/status, type: diagnostic_msgs/msg/DiagnosticArray}
+planning:
+  implemented: false
+  goal: {action: /planning/navigate_to_pose, type: nav2_msgs/action/NavigateToPose}
+  path: {topic: /planning/path, type: nav_msgs/msg/Path}
+  status: {topic: /planning/status, type: diagnostic_msgs/msg/DiagnosticArray}
+remote:
+  implemented: interface_only
+  submit_task: {service: /remote/submit_task, type: robot_interfaces/srv/SubmitTask}
+  status: {topic: /remote/status, type: diagnostic_msgs/msg/DiagnosticArray}
+execution:
+  implemented: false
+  velocity_command: {topic: /cmd_vel, type: geometry_msgs/msg/Twist}
+  emergency_stop: {topic: /robot/estop, type: std_msgs/msg/Bool}

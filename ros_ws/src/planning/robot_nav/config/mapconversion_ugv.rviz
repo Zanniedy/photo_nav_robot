@@ -1,0 +1,40 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Map
+      Name: UGV occupancy map
+      Topic:
+        Value: /mapUGV
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+      Alpha: 0.9
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: Zhao LIO odom path
+      Topic:
+        Value: /zhao_lio/odom_path
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+      Color: 0; 255; 0
+      Line Style: Billboards
+      Line Width: 0.04
+      Value: true
+  Global Options:
+    Fixed Frame: lio_odom
+    Background Color: 30; 30; 30
+    Frame Rate: 30
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/PublishPoint
+      Topic:
+        Value: /clicked_point
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Scale: 50
+      X: 0
+      Y: 0

@@ -38,7 +38,7 @@
     ba_cov: 0.0001
 
     gravity_norm: 9.81
-    acc_norm: 1.0
+    acc_norm: 9.81
     check_satu: true
     satu_gyro: 35.0
     satu_acc: 3.0

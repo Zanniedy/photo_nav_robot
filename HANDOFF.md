@@ -1,11 +1,475 @@
-# 交接文档（2026-11-01 更新）
+# 交接文档（2026-11-19 更新）
+
+## 当前状态：分层整理、建图工具纳入与回放验证
+
+### 本轮完成
+
+- `ros_ws/src` 已按职责整理为 `input`、`processing`、`planning`、`interfaces`、`application`、`bringup`、`remote` 和 `legacy` 层；旧的平铺包路径正在通过 Git 重命名/删除配对迁移。
+- 已将 `Map-Conversion-3D-Voxel-Map-to-2D-Occupancy-Map` 的 ROS2 源码纳入 `ros_ws/src/processing/mapconversion` 和 `mapconversion_msgs`，保留上游许可证；机器人侧去掉了运行时坡度图对 UGV 占据图的影响，并修复了邻域占据推断的 Y 坐标错误。
+- 点云到 OctoMap 的分辨率已改为 `0.05 m`，入口在 `ros_ws/src/planning/robot_nav/launch/mapconversion_replay.launch.py` 的 `resolution` 参数；当前回放实测 `/mapUGV.info.resolution = 0.05`。
+- 已验证纯建图回放：Zhao-LIO 预处理 → `/zhao_lio_x5/points/optimized` → `pointcloud_octomap_bridge` → `/octomap_binary` → `mapconversion` → `/mapUGV`、`/mapUAV`，RViz2 可视化正常。
+- Nav2 原生 Navfn 规划验证入口已实现，但本轮细分辨率建图时没有启动 Nav2、costmap 或底盘控制；当前只保留建图和 RViz2 进程。
+
+### 当前建图启动
+
+```bash
+source /opt/ros/humble/setup.bash
+source install_zhao_lio_x5/setup.bash
+source ros_ws/install/setup.bash
+export ROS_DOMAIN_ID=186
+export ROS_LOCALHOST_ONLY=1
+
+ros2 launch robot_nav mapconversion_replay.launch.py \
+  bag:=/home/lsy/cs_project/robot/experiments/mid70_bag_20261116_195353 \
+  rviz:=true rate:=1.0 resolution:=0.05 \
+  max_range:=20.0 max_update_range:=8.0
+```
+
+`resolution` 是点云进入 OctoMap 的体素分辨率，不是 Nav2 costmap 分辨率。分辨率减半会显著增加 OctoMap 叶节点和内存/序列化开销；需要实时性时可恢复到 `0.10`。
+
+### Nav2 规划验证入口
+
+- 组合启动：`ros2 launch robot_nav live_nav2_replay.launch.py ...`。
+- 使用实时 `/mapUGV`，全局坐标系为 `lio_odom`，机器人坐标系为 `imu_link`。
+- 只启动 `planner_server`、global costmap 和 RViz 点目标桥接，不启动 controller、BT navigator 或底盘速度输出。
+- RViz 的 `2D Goal` 发布到 `/goal_pose`，桥接节点调用 `/compute_path_to_pose` 并发布 `/plan`。
+- 规划入口文件：`ros_ws/src/planning/robot_nav/config/nav2_live_map_params.yaml`、`live_nav2_replay.launch.py`、`scripts/compute_path_to_goal.py`。
+
+### Git 收尾注意
+
+- 本仓库应提交源码、配置、启动文件和文档，不提交 `build_*`、`install_*`、`log_*`、`experiments/`、回放包或 RViz 临时文件。
+- `ros_ws/src/3rdparty/spdlog`、`libpointmatcher`、`pangolin` 属于外部依赖/嵌套仓库，不要把它们的内部历史误提交为普通源码；当前只保留已有子模块关系和本地构建使用。
+- 推送前必须确认提交只包含分层迁移、建图工具、Zhao-LIO 接入、规划验证入口和本交接文档。
+
+## 最新交接：预处理已迁回，下一步接路径规划
+
+### 已经做了什么
+
+- 输入前处理、官方 Dynablox 动态点云分支、PCD→2D 高度面板已迁回
+  `/home/lsy/cs_project/liop/zhao_lio`，提交为 **`3aeb9c8 预处理`**，未推送远端。
+- 原仓库独立构建6个包成功，36项C++、6项ROS接口测试及28秒实包链路验证通过。
+- 当前链路：基础过滤 → Zhao-LIO 定位；原始点云 + LIO TF → Dynablox → TSDF表面 → 二维显示。
+  Dynablox不反向接回LIO，不回删原LIO历史地图；用户反馈当前处理效果较好，尚无人体精度评测。
+- 后续算法修改以迁回的仓库为主，本仓库保留实验与机器人集成。
+  原仓库已有4个核心/后端未提交改动未覆盖、未混入上述提交。
+
+### 接下来做什么：接入路径规划，让机器人动起来
+
+1. **先接地图、定位和实时障碍。** 核对导航坐标系、`lio_odom`、`base_link`及雷达TF/里程计；
+   当前二维图只有占用和未知，没有自由空间，需先补齐可通行区域的地图来源与更新规则。
+   去动态图用于静态环境表达；局部避障必须保留实时人体等动态障碍，不能只订阅去动态点云。
+2. **先规划、不发速度。** 接入现有路径规划/导航链路，在RViz检查起终点、全局路径、
+   局部障碍及清除效果；验证绕障、无路可走、传感器断流等情况。
+3. **再接底盘、低速闭环。** 确认速度话题映射、限速、急停与失联停车后，在空旷区域
+   有人看护测试短距离到点、遇障停车/绕行、到点停止。以实际闭环运动为下一阶段验收。
+
+本轮只更新交接，**尚未接通导航控制或启动底盘运动**。
+迁回仓库入口：`bash scripts/replay_preprocessed.sh /path/to/rosbag2`，默认本机domain184；
+详细构建和边界见该仓库 `docs/preprocessing.md`。下文为历史实验记录，与此处冲突时以本节为准。
+
+## 2026-11-17 晚：按官方 Dynablox 源码移植 ROS2 并回放
+
+- 用户明确要求直接采用 `/home/lsy/cs_project/open_source/dynablox`，不继续用自拟时序占据算法冒充 Dynablox。
+  本轮先写的简化实现已撤去，未安装或运行；新增独立 `zhao_lio_x5/dynablox_ros2/`。
+- 官方提交 `44a1537a7cac953a503cde13e81ebd86de3d3ebe` 的 ever-free、clustering、tracking `.cpp` 直接参与编译；
+  配套 Voxblox 为官方 `dynablox/release`。保留源码快照、许可证和 SHA256；ROS1→ROS2、参数接口和 Eigen 兼容差异见包内 `SOURCE.md`。
+  未编辑用户给出的上游仓库。MID70 使用官方 Voxblox `merged` 射线积分，不套用旋转雷达的 2048×64 projective 模型。
+- 读取原始 `/input/lidar`，等待 LIO TF，逐点插值产生去畸变匹配副本；原始点记录、时间、强度和附加字段完整分到
+  `/dynablox/kept`、`/dynablox/dynamic`、`/dynablox/pending`。不循环接回 LIO 输入，不改 LIO 内部地图。
+- 6 项 C++、2 项 ROS2 接口测试通过。10.03 秒实包采样得到100帧输出，5帧完整点记录分区校验通过；
+  本机平均处理9.82 ms、最大15.11 ms，另有平均171.19 ms的TF/排队等待；初始化10次保护旁路，采样窗口无新增旁路。
+  这是运行验证，不是真人过滤正确率、整个人体删除率或 X5 实时性验收。
+- RViz：绿=当前保留点，红=官方物体级动态检测，黄=未分类/范围外；可开关 ever-free 种子、历史体素、原始扫描、旧LIO地图和TSDF表面。
+  检测阈值沿用官方示例，强动态显示仍需用户核验误删、漏删和反光/位姿影响，未宣称人体问题已解决。
+- 启动 `bash tools/run_dynablox_replay.sh`，仅本机 domain182，1倍速、不循环，旧动态过滤关闭；不启动导航或底盘。
+  实验记录在 `experiments/dynablox_mid70_20261117/`。下一次先确认进程状态；不要把旧LIO地图仍有行人等同于新检测分支没输出。
+
+### Dynablox 点云接旧 PCD→2D 工具
+
+- `bash tools/run_dynablox_map2d.sh`：在本机 domain182 启动旧 mapper 和带 Map Z Range 的 RViz，不重复启动 bag/LIO。
+- 输入 `/dynablox/static_map`，输出 `/map2d` 与 `/map2d/markers`，不是旧 `/zhao_lio/map`。
+- 独立配置在 `experiments/dynablox_mid70_20261117/map2d.yaml`，初值 ground_z=0、高度0.63～1.53m、分辨率0.05m。
+- 二维默认黑占用、灰未知，可勾选 Dynablox TSDF surface 对照；原 Dynablox 窗口仍用于看红绿动态检测。
+- TSDF点间距0.20m，0.05m投影可能稀疏；未填洞、未推断自由空间，不能当作可直接导航的地图。
+- 日志、PID及运行核验在同实验目录的 `map2d.log`、`map2d.pid`、`map2d-verification.json`；真人过滤效果待用户验收。
+
+## 2026-11-17 今日工作：X5 点云过滤、3D→2D 与地图保存
+
+本节只记录今天做了什么、实际结果和接下来要做什么。下方 11 月 14 日等章节保留为历史，
+其中“尚未建立 zhao_lio_x5 / 尚未实现前处理”的描述已经过时，以本节为准。
+
+### 今天已经完成
+
+1. **整理 X5 独立源码和前处理入口。**
+   - 当前已有 `zhao_lio_x5/`，包含 core、backend、ROS2 和独立的
+     `zhao_lio_pointcloud_preprocessor`；点云优化集中在这个前处理包，不散落到驱动里。
+   - 输入链路为 `/input/lidar → 前处理 → /zhao_lio_x5/points/optimized → LIO`。
+     `/input/imu` 同时供前处理和 LIO 使用。
+   - 02:57 已有基础提交 `5b4b982`（`add zhao_lio_x5 pointcloud optimization replay`）。
+     此后本地动态过滤、二维工具等变更不能视为已包含在该提交中；本次没有另做提交。
+
+2. **接好带外参的回放、IMU 辅助匹配与基础过滤。**
+   - 使用 `experiments/mid70_bag_20261116_195353`，前处理与 LIO 共用
+     `zhao_lio_x5/zhao_lio_ros2/config/mid70_x5_visual.yaml` 中已有的外参/对齐配置。
+     本轮动态过滤没有重新标定，也没有把原来的姿态对齐改成单位旋转。
+   - IMU 角速度先按 TF 转到雷达系；去畸变只用于匹配副本，输出保留原始点记录、坐标和逐点时间，
+     避免 LIO 二次去畸变。平移由点云匹配估计，不直接积分加速度冒充可靠位移。
+   - 按用户最终确认，基础高度过滤为 **base_link 下 -0.2～4.0 m**，最低强度 **5**，
+     体素尺寸 **0.10 m**。不是 MID70 上方 1.5 m。
+   - 这些值在 `zhao_lio_x5/zhao_lio_pointcloud_preprocessor/config/pointcloud_optimizer.yaml`。
+     缺 TF、IMU 不完整、匹配不可信时有保护性保留和状态输出。
+   - 回放补充的 `imu_link → base_link` 零偏移来自现有 URDF 模型约定，**不是实测外参标定结果**。
+
+3. **把动态过滤从逐点变化改为整簇运动判断。**
+   - 用户反馈“一个人都没滤掉”，旧方案只删局部不匹配点，不能代表整个人已删除。
+   - 现默认开启：自运动补偿 → 欧氏聚类 → 跨帧关联 → 位移/速度及形状检查 → 连续确认 → 整簇删除。
+     不再要求人体每个点都与旧位置不重合。
+   - 主要参数：聚类半径 0.35 m、至少 8 点、运动窗口 0.30 s、位移下限 0.10 m、
+     速度下限 0.25 m/s、连续确认 2 次；整帧删除比例保护为 40%。
+   - 新增 RViz 点簇框、ID、速度、点数和确认状态。绿色点为保留，红色点为删除；
+     原始点和累计地图在过滤视图中默认隐藏，避免旧点掩盖当前效果。
+
+4. **迁入并接通之前的 3D→2D 工具。**
+   - 当前源码：`ros_ws/src/processing/map_3d_to_2d/`；独立安装目录：`install_map_3d_to_2d/`。
+   - 订阅 `/zhao_lio/map`，把指定高度区间内的点投影到 `/map2d`，分辨率 0.05 m。
+     RViz 的 `Map Z Range` 面板可实时调整上下限。
+   - 这里的高度是 **lio_odom 地图中相对 ground_z 的高度**，不是前处理的 base_link 高度。
+   - 本轮重新打开了工具、确认接收最新地图，以及面板和二维显示订阅正常。
+     插件当前链接系统 `libyaml-cpp.so.0.7`，未再遇到之前缺少 `0.9` 的加载错误。
+   - 针对之前整体绿色/纹理显示异常，二维默认使用 `/map2d/markers` 显示黑色占用、灰色未知；
+     标准 OccupancyGrid 仍在发布，并非只画了一个替代地图。
+
+5. **完成测试及实际回放，但没有把冒烟测试当作真人识别验收。**
+   - 28 项 C++ 测试、3 项 ROS 集成测试通过。合成人形测试可整簇删除 90 点，
+     覆盖自运动、静态目标、多个运动簇、目标停止和原始点记录保留。
+   - 约 69 秒实包验证：293 帧执行删除，累计删除 12992 个点观测，517 次运动簇观测；
+     收到 679 次里程计、34 次地图。上述不是独立人数，也不是识别准确率。
+   - 开头 20 秒也删除了 8213 点；环境是否有行人未标注，不能排除采样变化、关联错误造成的误删。
+   - 随后完成整段 bag 的可视化回放；最新累计地图为 73985 点。
+     本轮没有实车部署、没有启动导航或底盘运动，也没有量化验证 X5 板载实时性。
+
+6. **按要求保存了当前地图，文件带时间戳。**
+   - 保存时间：**2026-11-17 14:15:34（北京时间）**。
+   - 保存目录：`experiments/maps/map_snapshot_20261117_141534_006831/`。
+   - 三维：`map_3d_20261117_141534_006831.pcd`，73985 点。
+     含 XYZ 和统一地图时刻 `timestamp`；该时刻是 **2026-11-16 20:01:55.188740608**，
+     来自 bag 的最后地图消息，**不是每个地图点原始采样时刻**。文件名使用本次保存时间。
+   - 二维：`map_2d_20261117_141534_006831.pgm` 和同名 `.yaml`，2089×3434 格，
+     占用 11379 格、未知 7162247 格、自由格 0。
+   - 保存的是用户滑块调整后的 **ground_z=0、z_min=0.63、z_max=1.53 m**，不是初始默认 0.10～1.50 m。
+     已另存 `mapper_saved.yaml`。普通 `ros2 param dump` 仍显示初始参数，不能代替实际滑块状态。
+   - 同目录有原始消息 CDR、运行参数、`metadata.json`、校验结果和 `evidence/` 验证记录。
+     新增 `tools/map_snapshot.py` 用于保存和重新发布快照。
+   - 已校验 PCD 坐标、地图时间及文件哈希；PGM 无损还原栅格。
+     独立 domain180 中重载后，三维 ROS 消息、重新投影的二维 ROS 消息与原结果一致，PCD 字节一致。
+
+### 还没有解决、下一步要做
+
+- **优先验收真人过滤效果。** 找出 bag 中人员实际运动的时段，逐帧对照原始点、保留点、删除点和跟踪框，
+  确认是整个人体而不是少量碎簇被删除；统计漏删、静态误删和轨迹中断。不要只继续降低阈值制造红点。
+- **处理确认延迟造成的历史残影。** 当前通常约需 0.4 秒确认；确认前的点已经进入 LIO，
+  本方案不会回删累计地图中的旧点。后续要决定延迟入图、静态确认后入图，还是地图端清理。
+- **补强复杂场景。** 人靠墙/多人靠近会粘连，远处稀疏点、遮挡、交叉、目标刚出现可能保留；
+  静止的人本就不是运动过滤目标。要用真实片段定位分割、关联或匹配失败，不能承诺“所有人都滤净”。
+- **继续核验地图几何和外参。** 保存地图约覆盖 X=−15.97～86.39 m、Y=−26.05～143.56 m；
+  是否符合实际行走范围、是否存在漂移或残余倾斜尚未量化验收。
+  保留已有对齐配置，进一步核实真实 base_link/IMU 关系，不用压平显示掩盖问题。
+- **二维地图还不是可直接导航的完整地图。** 当前只投影占用点，没有射线清空/自由空间推断，
+  保存结果自由格为 0；需要按导航目标补足未知与自由空间策略，并验证低矮真实障碍不会被高度/强度阈值误删。
+- **最后再做板端部署和版本收尾。** 在上述效果验证后测 X5 CPU、延迟、积压及完整负载，
+  再决定部署。仓库存在大量其他未提交改动；提交时只整理相关文件，不全库 add/reset。
+
+### 留给下一次会话的状态
+
+- 本轮可视化使用 **ROS_DOMAIN_ID=179**：整簇过滤回放和随后打开的二维工具。
+  bag 已播完，节点/RViz 在本轮工作时仍保留；下一次需重新确认进程是否仍在，不能当成永久运行服务。
+- domain180 只用于保存结果的重载验证，测试结束已清理，不影响 domain179。
+- 最新保存内容以该目录的 `metadata.json` 为准；PCD/PGM 是快照，不会随之后拖动滑块自动变化。
+- 算法细节已有包内 README，本节不重复写启动、安装或部署操作手册。
+
+---
+
+以下为历史交接记录。
+
+
+
+自主巡游。机器人按预设路线在商场公共区域自主行走，可按时段切换不同路线
+与停留点位。人流密集处降低速度、延长停留时间，人流稀疏处保持移动以维持曝
+光，全程不越出商场授权范围。
+自动避障。通过激光雷达。遇到行人靠近先减速，距离过近则停止并语音致歉；
+被围住或卡住时自主后退、转向重新规划，多次失败后原地等待并上报后台，不强行
+穿越人群。
+主动邀客。在机器人周边数米范围内检测停留或朝它走来的行人，用语音 发起拍照邀约。同一顾客短时间内不重复骚扰，对方拒绝或不理会时停止邀
+约、让出通道
+
+
+
+## 2026-11-14 后续开发交接：点云预处理包与 zhao_lio_x5
+
+### 用户最新方向与实际完成状态
+
+- 用户希望把地面相关点云处理、瓷砖反光异常点处理、动态行人点处理集中到独立点云预处理功能包，后续接在 zhao_lio 前，而不是零散堆进驱动、输入适配或可视化配置。
+- 用户要求将 zhao_lio 整理到当前项目，形成 `zhao_lio_x5`。当前项目根目录是 `/home/lsy/cs_project/robot`，算法源码**已经复制在** `ros_ws/src/processing/zhao_lio/`，包括 `zhao_lio_core`、`zhao_lio_backend`、`zhao_lio_ros2`；本次尚未新增 `zhao_lio_x5` 目录或同名 ROS 包，也未实现新的预处理包。
+- 上轮提出的 `robot/zhao_lio_x5/` 下保留三个 ROS 包的结构只是候选方案。**待确认 `zhao_lio_x5` 是整体源码目录名，还是单独的 ROS 集成包名，以及最终放置位置**；不能把候选目录结构当作用户已经确认的迁移方案。
+- 本轮只完善本地交接文档，没有移动源码、修改包名、构建部署、同步远端或操作正在运行的机器人。下文远端进程和 RViz 状态属于上次实测留存，本轮没有再次核验。
+
+### 预处理层的职责与边界
+
+拟议数据流（新包名和新话题名待实现时确定，图中不代表已存在接口）：
+
+```text
+MID-70 → robot_input → /input/lidar → 点云预处理包 → 处理后点云 → zhao_lio
+IMU    → robot_input → /input/imu ───────────────────────────→ zhao_lio
+                              └→ 按需供预处理使用，须有有效标定和时间对齐
+```
+
+| 模块 | 拟承担职责 | 不应承担或冒充的能力 |
+|---|---|---|
+| 驱动 / robot_input | 采集、消息规范化、时间适配和输入检查，保留标准输入供对照 | 不在输入层静默改变外参或混入未经验证的环境过滤 |
+| 点云预处理包 | 组织反光异常点过滤、地面分类/处理、动态点识别或掩码，输出处理统计 | 不伪造标定，不把降低点数等同于提升定位质量，不发布运动控制 |
+| zhao_lio / X5集成层 | 保留估计器、点时间处理与地图更新职责，配置预处理接入和运行参数 | 不重复进行已经完成的补偿，不把可视化冒烟当作导航验收 |
+
+- **地面处理**：在可信姿态与外参前提下，评估地面分类、异常高度点识别等功能；不默认删除所有地面点，也不通过强行压平地图掩盖姿态误差。IMU刚性安装、旋转/平移外参、时间同步仍是独立前置问题，不能全部归入点云过滤解决。
+- **反光处理**：保留瓷砖与普通地面对照数据，验证异常点过滤与真实地面/低矮障碍保留情况；具体策略和阈值待数据验证，不预设单一强度阈值即可解决。
+- **动态行人处理**：优先统一动态点标记/筛选接口，再评估跨帧或检测辅助方案。需要跨帧位姿、地图反馈的方案须明确依赖，不能假定单帧预处理即可可靠识别人；若要做到“允许参与当前感知但禁止写入静态地图”，还需估计器/地图端支持，不仅是在入口删点。
+- **导航边界**：静态建图过滤分支不能直接替代实时障碍物输入；行人从静态地图中剔除，不等于导航中忽略行人。当前仍不启用 Nav2 或底盘运动。
+
+### 后续实现应保持的输入契约
+
+1. 预处理输入使用现有 `/input/lidar`，输出到独立话题，保留原始标准输入便于回放对比；默认不修改现有实机链路，先支持禁用过滤/旁路的对照模式。
+2. 保留 PointCloud2 中 x/y/z、float64绝对秒 `timestamp` 及所保留点对应的强度、标签等字段；不得把逐点时间全部换成帧时间。若做聚合/下采样，需明确代表点及时间规则，不能随意平均时间后继续宣称满足现有输入契约。
+3. 保留真实 header 时间和坐标系语义；不能只改 `frame_id` 而不变换坐标。若姿态用于地面判别，优先在内部判别后保留输出点的原坐标约定；若必须变换输出坐标，需同时调整并验证算法外参约定。
+4. 先确认 zhao_lio 现有逐点时间处理和运动补偿路径，再决定新增处理位置，避免重复补偿。姿态相关处理缺少标定/时间条件时应明确报告不可用，不能静默采用单位外参作为正式结果。
+5. 提供输入/输出点数、各类剔除数量、空帧/丢帧、处理耗时及配置状态；拒绝或旁路策略须可诊断，避免“看起来更干净”却已破坏输入连续性。
+6. 优先用录制数据离线对照，避免再次通过多个跨机大点云订阅器制造百兆链路背压；实机验证时分别记录算法处理耗时、端到端延迟和监控自身开销。
+
+### zhao_lio_x5 整理要求与接手顺序
+
+1. 先确认包形态和目录位置。优先保留三个现有算法包的职责，不因总体命名要求就直接合并估计器、后端与ROS封装。
+2. 明确唯一活跃源码位置；若复制到新目录，不得让同一个 colcon 工作区发现两套同名 ROS 包。选择迁移、显式隔离旧副本或独立工作区，并更新构建/同步入口，不能盲目复制后直接全量构建。
+3. 保留 `LICENSE`、`SOURCE.md`、`SOURCE.sha256` 来源记录，补充X5改动与新路径说明；不改原始 `/home/lsy/cs_project/liop/zhao_lio`，不丢失当前工程已有修改，不覆盖旧实验日志。
+4. 整理完成后先验证“不启用新过滤”的编译和回放基线，再添加预处理包骨架及字段/时间/坐标契约测试；依次开展地面、瓷砖反光、行人穿行对照，不同时打开所有策略后仅凭画面判断。
+5. 验收应覆盖静态结构保留、动态残影、地面高度/倾斜、位姿连续性、点时间有效性和X5资源开销。没有外参和精度真值时只报告观察指标，不宣称定位精度已验收。
+6. 实机部署另行进行，沿用备份、独立安装空间、急停、速度隔离和生产标定门禁；不得直接用临时单位外参替换正式配置。百兆链路、完整轨迹持续增长和输入积压仍需独立解决。
+
+## 2026-11-14 现场总结：安装外参、地面反光与动态行人
+
+本节记录用户查看建图后的现场反馈及下一步方向。当前完成的是远程 zhao_lio 运行、本机 RViz 可视化和资源采样；**尚未完成外参/时间标定、地面高度问题归因、反光过滤或动态行人剔除**。下述现象与原因假设不能替代标定和对照实验结论。
+
+### 1. IMU 与雷达安装姿态不一致，地面高度存在问题
+
+- 用户反馈：现有底盘 IMU 与雷达并非同一安装姿态，目前难以做好标定；需要重点排查姿态估计与地面倾斜、高度异常之间的关系。当前观察模式使用单位旋转、零平移临时外参，不能代表真实安装关系，也不能用当前地图判定地面真实高度。
+- 后续硬件方向：考虑增加独立外置 IMU，与雷达采用可靠的刚性固定，尽量明确安装轴向，并测量两者的相对位置，特别是 Z 向高度关系。目标是获得稳定、可测量的雷达—IMU 相对姿态和位置，再进行姿态估计与地面高度验证；**外置 IMU 尚未安装、接入或验证，不是已经完成的改造**。
+- 标定要求：不能把“安装姿态不同”直接判定为无法标定，也不能把“刚性绑定/已知高度差”当作完整标定。后续仍需确认坐标轴方向、完整旋转和平移外参、时间对齐及 IMU 测量单位；区分雷达—IMU 相对高度、传感器离地高度和地图坐标系 Z 值，不能仅凭一个高度差确定全部姿态与高度关系。
+- 验证计划：先记录安装照片、轴向和尺寸，完成输入与标定验证，再在已知平整地面进行静止及受控运动对照，记录地面法向、拟合残差和高度随时间的变化。将外参、时间积压、估计器漂移分别排查，不预先把所有高度异常归因于某一个因素；未验证前不接管导航。
+- 方案变更说明：下方 2026-11-11 的“不另接外置 IMU”是当时方案；当前新增“评估与雷达刚性固定的外置 IMU”方向，旧记录保留为历史，不代表已经切换硬件。
+
+### 2. 光滑瓷砖地面的反光问题
+
+- 用户反馈：光滑瓷砖地面的反光是当前建图需要处理的现场问题。需要检查疑似反射异常点、地面下方点或地面缺失的具体表现，避免将其误认为真实结构写入地图；本轮尚未做专门数据标注或定量归因。
+- 验证计划：对光滑瓷砖与非反光地面做对照采集，保留原始点云、强度和可用回波信息；在姿态/地面参考可信后，再评估距离、强度、邻域及跨帧一致性等过滤候选方案。
+- 验收边界：对比过滤前后的异常点残留、真实地面及低矮障碍保留情况，不直接用固定 Z 截断或单一强度阈值掩盖问题。当前未部署针对瓷砖反光的专用过滤。
+
+### 3. 行人进入建图区域，动态目标混入地图
+
+- 用户反馈：建图时行人误入，需避免动态人体点进入静态地图形成残影或错误障碍。当前观察链路没有启用动态行人剔除，人员检测/摄像业务仍按此前隔离要求关闭。
+- 采集措施：先在无人或可控人员通行条件下采集静态基线，再单独录制行人穿行数据，区分环境结构与动态目标污染。
+- 算法方向：评估跨帧动态一致性、静态点确认后入图，或有标定前提的人体检测辅助屏蔽；分别检查动态点对位姿配准和地图写入的影响，不只隐藏 RViz 显示。仅作为后续候选方案，本轮未实现。
+- 验收边界：检查行人离开后的地图残影、真实静态障碍的保留及新增板载算力开销；建图剔除动态目标不能等同于导航时忽略行人，实时避障仍需保留动态障碍感知。
+
+### 下一步优先级
+
+1. 明确外置 IMU 刚性安装方案，建立真实安装关系与时间对齐；保留此前输入积压、百兆链路与长期轨迹消息增长问题的排查。
+2. 完成姿态/外参验证后，单独定位地面倾斜与高度异常，再开展瓷砖反光对照和过滤验证。
+3. 在可信静态建图基线上验证行人动态点处理，并重新测量输入、建图及新增处理模块的资源开销。
+
+本次仅补充交接总结，不修改算法、参数、标定状态或远端运行进程；此前启动状态及实验边界见下节。
+
+## 2026-11-14 下午：zhao_lio 已在 X5 运行，本机显示地图
+
+- 用户后续明确要求启动 zhao_lio；在原隔离实验目录完成三包 ARM 构建并运行 `run_lio_visual_only.sh --acknowledge-uncalibrated-visual-only`。本机只留建图 RViz，配置 `experiments/mid70_nav_x5_20261114_1355/lio_visual_only.rviz`，真实截图 `rviz_lio_reduced.png`。
+- **未标定观察模式**：临时单位旋转/零平移，不改生产标定门禁、不伪造 valid。输出 `/smoke/zhao_lio/{map,cloud_world,path,odom}`，固定坐标系 `smoke_odom_uncalibrated`，publish_tf=false；无 Nav2、后端回环或运动命令，急停和速度隔离继续保持，Web/无关应用仍关闭。
+- 首次多订阅器测试出现输入长间隔、169m位姿发散，已停算法并保留失败日志。板端网口只有100Mbps；减少跨机大点云/完整路径重复订阅并重启估计器后，120秒复测收到1199条位姿，约9.99Hz，无非有限值/倒序，窗口内相对首个位姿最大偏移3.24cm（非精度真值）；标准IMU观测约200Hz，无此前数十秒断流。
+- 复测60秒整板CPU平均19.74%、峰值24.78%；zhao_lio平均17.30%单核、RSS峰值25.60MiB，输入73.74%单核，采样器22.14%单核（包含在整板结果），CPU最高52.43°C、可用内存最低6608.48MiB、swap=0。属于本次静止/未标定场景，不是完整导航或运动建图验收。
+- 当前留输入+算法+本机建图窗口供观察，采样器已退出。远端算法PID记录 `lio_visual.pid`；单独停止用 `bash stop_lio_visual_only.sh`，然后才可停输入或恢复旧业务。运行中不可 `/input/reset_time`；完整路径会持续增长，长期运行和带宽背压仍待处理。详见实验 README 的算法阶段记录。
+
+## 2026-11-14：MID-70 / X5 真实输入冒烟与 RViz
+
+- 用户要求同步远程、关 Web/无关业务、本机 RViz 可视化及算力记录；随后明确尚未标定，改为无运动冒烟。远端使用独立 `/home/sunrise/mid70_nav_x5_20261114_1355`，未覆盖 `~/max_robot`，旧源码/配置已备份。
+- 实际发现 MID-70 `192.168.10.20`，广播码 `3GGDJ6100100691`；输入6包及驱动2包完成 ARM 构建。Web、旧 ROS 业务、桌面、摄像、蓝牙/音频等已停并记录恢复清单，SSH/网络/时钟保留；运行时 mask 重启失效。
+- 真实点云已在本机 RViz2 显示，ROS domain 178；底盘速度重映射到隔离话题并持续保持软件急停，未下发目标或非零速度。未标定门禁按预期拒绝 zhao_lio；没有运行 Nav2。
+- 冒烟发现 Python CustomPoint 解码/转换阻塞输入；新增经过校验的原始 CDR/NumPy 转换与标准 PointCloud2 CDR 发布，IMU 改浅拷贝，仅独立重建 header，不改变测量。最终 76 个 Python 单测、3 个 ROS 集成、16 个底盘 C++ 用例通过。
+- 首帧时间锚受启动排队影响，曾持续 future 拒绝；在无下游估计器时显式 `/input/reset_time` 后恢复。最终雷达约10Hz、原始IMU 200Hz、标准IMU约198Hz；仍有明显 IMU 积压及29条累计过期拒绝，**输入实时性尚未验收，不能接管导航**。
+- 最终60秒整板CPU平均13.72%、最高19.75%；输入节点70.12%单核、底盘桥接9.88%、驱动4.89%，采样器自身21.41%单核计入整板；CPU最高52.13°C，最低可用内存约6.47GiB，swap=0，BPU采样为0。这些是输入+本机显示负载，不是完整导航负载。
+- 当前留真实输入和本机 RViz 供查看，无关服务保持停止；停输入及恢复旧业务命令、失败/修复记录、CSV/JSON和截图见 `experiments/mid70_nav_x5_20261114_1355/README.md`。恢复业务前先停此次输入并确认现场安全；不要直接执行旧部署脚本或重启自动导航。
+
+## 2026-11-11：mid70 分支目录迁移与输入样板
+
+- 已创建并切换 `mid70`；保留原有未提交改动，未做 Git 提交，未部署或操作机器人。
+- 目标是 MID-70 + 底盘原有 IMU，不另接外置 IMU。新入口为 `robot_bringup`，先输入时间适配，后标定，再接处理/规划。
+- 用户随后明确：样机未上电，不做实物调试；处理算法使用本机 `/home/lsy/cs_project/liop/zhao_lio`。已复制其三个源码包到 processing/zhao_lio，默认关闭处理入口，外参必须显式标记已标定才可启用；详见 `docs/zhao-lio-integration.md`。
+- `ros_ws/src` 按 input / processing / planning / remote / application / interfaces / bringup 分层；映射和接口见 `docs/architecture.md`，使用说明见 `docs/mid70-input.md`。
+- 下方旧交接中的路径是历史布局，查找源码请按迁移表定位；历史实验产物不改写。
+- 新样板不发运动、导航或外参 TF；remote 只提供拒绝型接口，未配置后端。实际底盘桥接仍会写控制帧，显式启动需要现场安全确认。
+- 旧 build/install 保留；新构建使用 build_mid70/install_mid70/log_mid70。部署脚本要求确认目录迁移，Web service 路径也已更新，不能直接覆盖正在运行的旧服务。
+- 本机离线验证：50 个 Python + 117 个 C++ 用例通过；旧导航耗时断言首次失败，按原启动的 OpenMP 单线程约束重跑通过。构建、测试边界及未完成的 Web 全量回归见 `docs/mid70-validation.md`；不代表实物同步、标定或导航效果。
+
+## 2026-11-07：IMU 异常拒绝与当前项目 topo 规划
+
+- 用户最终确认：继续修改当前 `robot`，不是切换到 `ray-sentry-ying-`；后者仅作为 topo 架构参考，未修改该仓库。
+- `robot_vio` 在线与回放共用入口现有整帧 IMU 拒绝：去估计重力后的运动加速度上限 5 m/s²、角速度模长上限 1 rad/s，并拒绝非有限数和非递增时间戳。初始化前只能做重力模长一致性筛选，仍须静止启动；参数和限制见包内 README。原始 `/robot/imu`、底盘控制和连续断流恢复未修改。
+- 新增 `robot_topo_planner` Nav2 插件；`robot_nav` 源码默认全局规划改为缓存骨架图搜索，仍保留 `GridBased` ID、原控制器和局部避障。起终点连接有界，动态障碍复核边；无路径时不回退全图搜索。第一版不包含动态骨架重建，详见 `ros_ws/src/robot_topo_planner/README.md`。
+- 已先在本机编译并运行测试；后续远程检查与 ARM 验证见下。源码默认值变化不代表当前机器人进程已经切换；旧交接中列出的激光退化、图外外推和 TF 保活风险仍未修复。
+
+### 远程状态、板载算力与隔离验证
+
+- 远程确认是 `sunrise@192.168.10.42`，D-Robotics RDK X5 V1.0，8 核 Cortex-A55，当前 CPU 频率上限 1.5GHz。`max_nav_robot` 用户服务已自启，首页、JS/CSS、登录及状态接口正常，入口 `http://192.168.10.42:8000`。
+- **编译前基础模式采样**：约 30 秒 `vmstat` 加 15 秒 `mpstat/pidstat`，CPU 平均空闲 84.99%，最忙核心平均利用率约 23%；内存可用 5.8GiB / 总计 6.9GiB，swap 使用 0；CPU 约 59°C。BPU sysfs 当时读数 9%，不是持续负载统计。
+- 主要进程 CPU 占用（100% = 一个核心）：`person_tracker` 61.47%，`camera_node` 40.60%，Web 10.33%。BPU 使用者为人员检测进程；CPU 与 BPU 的余量不能直接互换。
+- **上述不是完整导航负载**：未设置默认地图，`nav` / `slam` 未启动，定位无数据，无巡逻或前台任务。正式配置仍是 Navfn，新的 IMU 过滤与 topo 尚未启用，不能由基础模式空闲比例推断全栈实时性。
+- 用户要求编译验证后，将 `robot_vio`、`robot_topo_planner`、`robot_nav` 快照放入远程 `/tmp/robot_compile_verify_20261107_1627`，使用独立 build/install、单任务低优先级构建，不覆盖正式工作区，不重启 Web/底盘，不发送运动指令。进度和退出码分别见该目录的 `compile.log` / `compile.exit`、`verification.log` / `verification.exit`；临时目录重启后可能清理。
+- ARM 原生 Release 编译三个包全部成功（单任务约 37 分钟）。GoogleTest 共 **58 个用例全部通过**：topo 10、VIO 23（含 18 个估计器/IMU 用例）、robot_nav 25；colcon 连同 10 个 CTest 条目汇总为 68 条、0 失败。插件通过 Nav2 pluginlib 加载，安装配置校验为 topo 与 IMU 5m/s²、1rad/s；这些配置只在隔离安装中生效。
+- ARM 地图基准：442×329 网格压缩为 392 节点、362 边，图构建 281ms；100 次查询中参考 A* 与 topo 均有 69 条可达、漏路 0。平均查询 topo 19.0ms、参考网格 A* 36.8ms，平均展开图节点 57.1 加连接搜索 3545.6（参考 16240.5）。这是离线核心算法对照，**不是 Navfn 或实机导航时延**。
+- 两段已有录制（run2 642 帧、run3 1444 帧）在 ARM 完整回放，图片逐文件 SHA256 与本机数据一致；两段均 0 重置、0 IMU 拒绝，关键帧 45 / 104。单 OpenCV 线程、关闭回环时墙钟 59.621s / 134.218s，约 **10.8fps**；前后端合计均值约 85.7 / 85.5ms，P95 129.9 / 128.6ms。无独立轨迹真值，不据此宣称定位精度。
+- 用同一 run2 补测 OpenCV 四线程：35.162s、**18.3fps**，前后端合计均值 47.8ms、P95 85.9ms，进程平均约占 2.05 个核心，0 重置。该低优先级离线试验含 JPEG 解码/读写，在线节点未设置相同线程限制，不能直接等同在线帧率；但说明空闲核心不自动等于 30fps 实时能力。优先分析前端耗时、线程扩展与 BPU 适配，而非只看总 CPU 空闲。
+- 仍有既存 OpenCV/TBB `libtbb.so.2` / `.12` 链接冲突警告，以及原导航测试的 dangling-else 编译警告；未在本轮修改依赖。最终 Web PID 仍为 1163、重启次数 0、HTTP 200，正式安装仍为 Navfn。结果已取回本机 `/tmp/robot_arm_verify_results_20261107.tar.gz`，SHA256 `4e7fced4c48f7349e271c3e98f23dd95d9753e7d2a07b39df3645417d57b791d`。
+
+## 2026-11-06：定位链路排查与学习型视觉前端实验（接手先读）
+
+### 当前目标与状态边界
+
+- 用户当前优先级：先看清运行模式和数据流，改善视觉定位，重点关注严重激光退化时是否还能可靠定位；神经网络先做可验证的实验，不直接黑箱替换整个估计器。论文、软著和实习展示是后续目标，本轮没有完成论文创新性论证或软著材料。
+- 当前工作目录 `/home/lsy/cs_project/robot`，实际分支 **`stage1-voice`**。下文旧记录中的分支、部署状态和下一步计划均是对应日期的历史信息，不代表本次现场状态。
+- **本轮只做本机源码检查、离线回放和测试，没有连接机器人、发运动指令或部署。** 未改在线融合节点、估计器算法、实机默认配置；没有训练或微调神经网络。
+- 已补充包说明、实验报告和离线对比工具；**没有完成整个仓库的搬迁、清理或目录重构**，不要把“整理”理解成已经删除旧代码或统一了全部入口。
+- 首要结论：直接用 XFeat 描述子匹配替换 KLT 效果不理想；**XFeat 补点 + KLT 连续跟踪**更有继续研究的价值，但还不能证明精度提升，更没有解决无激光定位问题。
+
+### 目录导航与当前数据流
+
+| 位置 | 接手用途 |
+|---|---|
+| `ros_ws/src/web/` | `start.sh`、FastAPI 后端、进程管理、建图/导航切换、网页控制台 |
+| `ros_ws/src/robot_bridge/` | 底盘串口与 IMU 等硬件输入 |
+| `ros_ws/src/robot_nav/` | 总 launch、激光里程计、EKF、全局地图定位和导航配置 |
+| `ros_ws/src/robot_vio/` | 朝天相机融合节点、前端、GTSAM 估计器、离线回放与实验脚本 |
+| `docs/xfeat-2026-11-06.md` | 本次神经网络前端的条件、完整指标、限制和结论 |
+| `ros_ws/log/xfeat_experiment_20261106/` | 本机实验产物；按现有规则被 Git 忽略，不随代码提交 |
+| `ros_ws/src/3rdparty/` | 第三方依赖；不要为整理目录而随意移动或删除 |
+
+当前源码中的启动与定位关系如下，**不是对机器人当前进程的实时确认**：
+
+```text
+web/start.sh → FastAPI → 自动启动 rosbridge / base / points / camera / led / person
+                       └─ base: ros2 launch robot_nav robot.launch.py slam:=false
+建图模式 → slam_toolbox
+导航模式 → map server + map_localizer + Nav2
+
+朝天 RYS USB 相机 → fusion_odom_node 内直接 V4L2 采集 → 视觉前端 ┐
+底盘 MCU → robot_bridge → IMU / 静止信息                     ├→ GTSAM 固定滞后优化
+C1 激光 → lio_slam_node → 激光里程计                         ┘
+优化关键帧 + IMU 外推 → /fusion_odom
+优化关键帧 + 原始激光增量（不可用时 IMU 回退）
+                     → /lio_ekf_odom + TF lio_odom → base_footprint → Nav2
+激光地图匹配 → map_localizer → TF map → lio_odom
+
+前向 AX USB 相机 → 人员/人脸检测、person_locator、网页预览（另一条链路）
+```
+
+- `robot_nav/config/launch_config.yaml` 当前为 `odom_source: fusion`、`compare_odom: false`；缺少 `robot_vio` 或标定文件时的 EKF 回退发生在 **launch 启动阶段**，不是运行时失效切换。
+- `ekf` / `raw` 模式在依赖可用时仍可能启动融合节点做对照；`raw` 改了 TF 发布者，但不能据此认定 `/lio_ekf_odom` 也完全切到了原始激光输出。排查要同时看话题和 TF 来源。
+- 视觉前端使用接收时间减 `cam_latency=0.10`，相机队列最多 3 帧；流程为 KLT → 往返检查 → 去畸变后的基础矩阵 RANSAC → 网格补点 → 关键帧 → IMU/激光/投影/平面/ZUPT 因子 → 6 秒固定滞后优化。ORB 用于回环，不是主跟踪器。
+- 目前是**局部融合里程计**，不是能加载持久视觉地图的全局视觉定位系统。全局 `map → lio_odom` 仍来自激光地图匹配。
+- **在线 `use_lio:false` 只关闭图中的激光因子，不会自动关闭导航输出的激光增量路径。** 离线 `vio_replay` 没有覆盖该导航输出、TF 保活或闭环导航，不能直接推断在线降级表现。
+- 录制脚本独占朝天相机。不要照搬历史“停融合节点后开车”的流程：它可能是唯一的导航 TF 来源。再次采集前先停自主任务，明确底盘控制、里程计和 TF 的独立来源。
+
+### 已确认但尚未修复的可靠性问题
+
+| 位置 | 发现与风险 |
+|---|---|
+| `robot_vio/src/estimator.hpp` 的 `lio_delta()` | 没有过滤无效样本，也没有限制插值时间间隙；本机最小编译探针中，两条无效样本仍成功返回 1m 增量，相隔 10s 的样本仍能插值得到中间 0.6m 增量 |
+| `robot_vio/src/fusion_odom_node.cpp` 导航输出 | 继续使用上述激光增量；只修改图内权重不能解决整条输出链路的问题 |
+| `robot_nav/src/lio/lio_slam_node.cpp` | ICP 接受条件主要是点数和相对预测位姿偏差，不等同于方向可观测性检查，可能接受退化但看似合理的结果 |
+| `robot_vio/src/estimator.hpp` 激光因子 | 接受的激光约束基础位置 sigma 约 1cm、没有鲁棒核；显式拒绝时主要放宽 XY，仍需检查失效时的权重策略 |
+| `robot_nav/src/common/dynamic_filter.hpp` | 动态点比例超过默认 30% 时清空动态标记，会重新放行这些点 |
+| `robot_vio/src/fusion_odom_node.cpp` 的 `nav_keepalive()` | 用新时间戳重发冻结位姿和零速度，TF 新鲜不等于定位正常 |
+| `robot_nav/src/map_localizer_node.cpp` | 接受阈值 0.4、丢失阈值 0.3；内点率约 0.35 时可能不断拒绝匹配但重置丢失计数，长期仍显示 tracking |
+
+另做过一次独立于 XFeat 实验的故障注入，产物在 `/tmp/robot-fusion-audit-523toB/`：
+
+- 对 `run3` 删除第 8–16 秒的激光样本，平面位置相对完整输入基线最大偏离约 **0.85m**，重置次数为 0。
+- 同一时段注入 X 方向 `+0.1m/s` 漂移（累计 0.8m），保留原有效标志，相对基线最大偏离约 **0.91m**，重置次数为 0。
+- 完全关闭激光时出现 1 次重置。以上偏离是**与基线的差，不是独立真值误差**；不能据此给出定位精度。
+- 这些风险本轮**均未修复**；`running`、`tracking`、TF 持续更新和“零重置”都不能单独当作定位健康证明。
+
+### 神经网络实验做了什么
+
+使用官方预训练 XFeat，同一离线估计器对比 3 个前端 × 2 段数据 × 有/无激光，共 **12 组**完整回放：
+
+1. 原 C++ KLT 前端。
+2. XFeat 逐帧描述子互近邻匹配 + 几何筛选。
+3. XFeat 负责补点，KLT 负责连续跟踪；点数上限 192，8×8 网格、每格最多 3 点、15px 最小间隔，低于目标点数 80% 时补点。
+
+新增/修改的实现入口：
+
+- 新增 `ros_ws/src/robot_vio/src/feature_tracks.hpp`：导入 `id,x,y,age` CSV、验证格式/重复 ID/边界、使用原标定去畸变。
+- 修改 `ros_ws/src/robot_vio/src/vio_replay.cpp`：增加 `features_dir`、`output_csv`、`opencv_threads`、`seed`；输出帧号、重置和逐帧前端诊断。缺失特征文件会明确失败，不静默当作无特征。
+- 新增 `ros_ws/src/robot_vio/scripts/xfeat_tracks.py`：导出描述子或混合跟踪轨迹、真实前端计时、模型来源与配置元数据；不会自动下载、打开相机或控制机器人。
+- 新增 `ros_ws/src/robot_vio/scripts/summarize_frontends.py`：汇总 JSON/CSV、绘制按重置分段的轨迹；网络耗时采用导出器计时，不能拿 C++ CSV 导入时间冒充推理时间。
+- 新增 `test/test_feature_tracks.cpp`、`test/test_xfeat_tracks.py`，修改包内 `CMakeLists.txt` 注册 C++ 导入器测试；新增包内 `README.md` 和 `docs/xfeat-2026-11-06.md`。
+
+保留激光时，**成功输出关键帧上的中位数**如下；这些是约束数量，不是定位精度：
+
+| 数据 | 前端 | 地标 | 本次新增视觉因子 | 重置 |
+|---|---|---:|---:|---:|
+| run2 | KLT | 36 | 8 | 0 |
+| run2 | XFeat 描述子 | 7 | 0 | 0 |
+| run2 | XFeat + KLT | 49 | 12 | 0 |
+| run3 | KLT | 6 | 3 | 0 |
+| run3 | XFeat 描述子 | 1 | 0 | 0 |
+| run3 | XFeat + KLT | 19 | 12 | 0 |
+
+- 描述子版轨迹年龄中位数仅 1 帧，不适合后端至少 3 个关键帧观察后再三角化的要求。混合版更容易形成持续轨迹，但仍需检查其正确率。
+- 无激光时，KLT / 描述子 / 混合版的重置次数分别为 `run2: 0/0/1`、`run3: 1/2/0`；**六组实验的关键帧地标中位数全为 0**。混合版在 run3 不重置，不代表能够可靠定位。
+- 本机 CPU 前端平均/P95：KLT 约 `5–6/8–9ms`；混合版 run2 为 `37.70/54.50ms`，run3 为 `26.75/56.52ms`。run3 混合版中位数虽为 4.03ms，网络仍在 46.3% 的帧调用，不能宣称每帧 4ms。
+- 没有独立轨迹真值，不能报告可信 ATE/RPE；只有两个短序列、一个种子，C++/Python 与 OpenCV 版本也不同。尚未验证 ARM 实时性、在线积压丢帧、相机断流或学习型前端在中途激光退化时的表现。
+
+### 数据、环境与复现
+
+- 原始输入未改动：`/home/lsy/max_robot/vio_data/run2`（642 帧）、`run3`（1444 帧）；相机内参 `/home/lsy/max_robot/calib/vio_camera_info.yaml`，配置 `ros_ws/src/robot_vio/config/fusion_odom.yaml`。
+- 模型源码和权重：`/tmp/robot-xfeat-20261106`，来源 `https://github.com/verlab/accelerated_features.git`，提交 `e92685f57f8318b18725c5c8c0bd28c7fe188d9a`，权重 `weights/xfeat.pt`，许可证 Apache-2.0。未把第三方源码/权重加入本项目，不能作为自研网络宣称。
+- 使用 **`/usr/bin/python3`**（Python 3.10、PyTorch 2.4.1、NumPy 1.21.5、OpenCV 4.7.0）；默认 `python3` 指向 Conda Python 3.14，缺少 torch/pytest，不要混用。CPU 为 i9-13900HX，本轮没有可用 GPU；C++ OpenCV 为 4.5.4。
+- 回放统一 `seed=7 opencv_threads=1 loop_enable=false`；原始帧全部参与，相同标定和估计器。完整构建、导出、回放和汇总命令见 [robot_vio README](ros_ws/src/robot_vio/README.md)，完整结果见 [实验报告](docs/xfeat-2026-11-06.md)。复用本轮模型时把 README 中的 `MODEL_DIR` 设为 `/tmp/robot-xfeat-20261106`。
+- 结果根目录 `ros_ws/log/xfeat_experiment_20261106/` 含 `summary.csv`、`summary.json`、`trajectories.png`；各 `run2/`、`run3/` 中有 `klt` / `xfeat` / `xfeat_klt` 的 `lio` / `visual_imu` CSV、逐帧诊断和日志，以及 `xfeat/`、`xfeat_klt/` 特征导出目录。
+- **交接/换机时须另行备份原始数据、标定、模型与实验输出。** `/tmp` 可能清理，`ros_ws/log/` 不入 Git；仅复制仓库无法复现实验。重复实验用新输出目录，不覆盖已有结果。
+
+已完成验证：新增 C++ 导入测试 **5 个**、Python 测试 **9 个**、原估计器测试 **9 个**，共 **23 个通过**；已构建更新后的回放工具和导入器测试，缺失特征目录探针按预期退出码为 2。已有 TBB2/TBB12 链接警告未处理。本轮未提交 Git。
+
+在仓库根目录复查已有测试（不下载模型）：
+
+```bash
+/usr/bin/python3 -m pytest -q -p no:cacheprovider ros_ws/src/robot_vio/test/test_xfeat_tracks.py
+ros_ws/build/robot_vio/test_feature_tracks
+ros_ws/build/robot_vio/test_vio_estimator
+```
+
+### 接手顺序与工作区保护
+
+1. **先保留当前在线默认前端，不将混合版直接部署为导航来源。** 阅读报告和回放轨迹，区分“约束增多”“未重置”和“精度提高”。
+2. 优先解决无激光时地标难以形成的问题：用独立参考运动检查时间对齐、相机/IMU 外参、初始化、视差和三角化；评估持续轨迹的正确率，不只比较数量。
+3. 在混合前端上研究更低频、自适应的网络补点，跟踪平均耗时、P95 和误匹配；之后再做实际 ARM 板端性能验证。
+4. 补充有参考轨迹的跨场景数据和中途激光掉线/漂移实验；同时修复 `lio_delta()` 有效性/间隙检查、导航增量旁路及健康状态问题，再讨论可控实机验证。
+5. 论文方向需基于明确问题、可靠基线、消融和真值评测重新论证，不能仅以“接入 XFeat”或地标数量上升作为创新/精度结论。
+
+工作区并非干净：原有 `HANDOFF.md` 修改、网页建图点位相关后端/前端/静态资源与测试改动均需保留；`spdlog` 子模块状态、未跟踪的 `libpointmatcher/`、`pangolin/` 不属于本次清理范围。另见未跟踪文件 `:memory:.ses`，来源未确认，未处理。**不要用整体 reset/clean 或覆盖同步消除这些改动。**
+
+## 既有系统概述与历史记录（保留原文）
 
 平面移动机器人：2D 激光（思岚 C1）+ 底盘 MCU（串口上报 yaw + 原始 IMU）+ 朝天 USB 相机（自研 VIO），无轮速计。驱动轮在前，原地转绕前轴（≈雷达正下方）。
 链路：`robot_bridge` → `lio_slam_node`（帧间 ICP）→ `lio_ekf_node` → slam_toolbox 建图 / map_localizer + Nav2（MPPI）导航，外加网页控制台 **MAX_NAV_ROBOT**（`ros_ws/src/web`）。
-并行在跑、还没进导航：`fg_odom_node`（lio + 陀螺，2D 因子图）、`robot_vio/vio_node`（相机 + IMU + lio 紧耦合因子图，见 11-01 第二节）
+**11-01 晚起默认改成** `robot_vio/fusion_odom_node`（原 `vio_node`，相机 + IMU + lio 紧耦合因子图）代替 `lio_ekf_node` 给导航发 odom + TF（`launch_config.yaml` 的 `odom_source: fusion`，已在 `0819a25` 提交，**没上机器人、没实测**，见「11-01 晚」一节）；`fg_odom_node` 只在 `compare_odom: true` 时起
 
 - git 根：`/home/lsy/cs_project/robot`，远端 `github.com/Zanniedy/photo_nav_robot`（main；10-26 的工作在 `stage1-voice`）
-- 实机：**现在统一走有线** `sunrise@192.168.10.42`（本机有线口 192.168.10.88）。无线备用：手机热点「罗莳远」（DHCP，10-26 是 10.43.231.227，会变），用 `ROBOT=sunrise@<ip> bash rsync.sh`；以后打算走公网转发。ARM64，代码在 `~/max_robot/ros_ws`，地图在 `~/max_robot/maps`
+- 实机：**现在统一走有线** `sunrise@192.168.10.42`（本机有线口 `enp3s0` 192.168.10.88，NM 配置「有线连接 1」）。**ssh 报 `kex_exchange_identification: Connection closed` 先看本机 `ip -br addr show enp3s0` 有没有 IP**：没有的话流量会进 Clash 的 `Meta` TUN 被它断掉，看起来像机器人掉线，`nmcli connection up "有线连接 1"` 就好（11-02 机器人重启后碰到过，10-27 的「掉线」可能也是这个）。无线备用：手机热点「罗莳远」（DHCP，10-26 是 10.43.231.227，会变），用 `ROBOT=sunrise@<ip> bash rsync.sh`；以后打算走公网转发。ARM64，代码在 `~/max_robot/ros_ws`，地图在 `~/max_robot/maps`
 - 同步：`bash rsync.sh`（本机执行）；**编译 + 重启用 `web/redeploy.sh [包...]`**（机器人上，ssh 里 `setsid nohup bash ~/max_robot/ros_ws/src/web/redeploy.sh robot_nav > ~/max_robot/redeploy.log 2>&1 < /dev/null &`），它会停干净、`-j4` 编译、清 FastDDS 共享内存再起后端。不要前台编译（10-26 网线松过、板子过载重启过）
 
 ## 一览（10-27 14:10）
@@ -25,12 +489,15 @@
 | 亚博 Speech_Lib 离线命令词模块 | 不用于播报；以后可能用来听唤醒词 |
 | 后端开机自启（systemd 用户服务） | 10-27 已装，没登录重启验证过 |
 | 每人打一次招呼（轨迹 id 去重）、打完等待 10s、丢失滴滴 + 原地转、localizer 重定位确认修复 | 10-27 已上机器人编译，**没实测** |
-| 云（ECS + EMQX） | 没动 |
+| 云（ECS + EMQX） | 11-02 EMQX 已起，**没有认证、端口全开**，见「11-02」一节 |
 
 需求（10-25 飞书「Max_robot」）：STAGE1 巡航识别到人脸后固定语音播报；STAGE2 识别到人脸后蓝牙 LED 软屏显示文字；STAGE3 识别到人脸后发信号给 AI 端交互。10-26 细化：**巡逻中看到人脸 → 搜索（走向人）→ 距离 ≤2m（靠激光+跟踪，近处人脸拍不全）→ LED `hello i am max` + 语音 → 回到眼睛、继续巡逻**。10-26 的代码都在分支 `stage1-voice`（`6d15bd9 大提交` + 之后的提交）。
 
 接下来按顺序：
--4. **导航改用 VIO 融合结果**（用户 11-01 定的方向）：`vio_node` 发 TF `lio_odom→base_footprint` + Nav2 odom，参数切换、EKF 留着回退。之前要先走一段有回访的路线（矩形回到起点）验证闭合误差和局部回环
+-7. **云 EMQX 安全**（11-02，见「11-02」一节）：MQTT 没有任何认证、所有端口对公网开放；管理后台密码被改过但不知道是谁改的。先确认密码、限 18083 来源 IP，再加 MQTT 用户名密码认证
+-6. **4G 上云**：等买的 EC20 到货后接上机器人、切 ECM、配路由优先级；之后写 `cloud_agent`
+-5. **建图时记录点位**（11-01 晚，网页 + 接口，见「11-01 晚」一节）：本机测试过，**没上机器人**。上机器人只要 `rsync.sh` + `redeploy.sh`（不带包名，不用编 ROS 包）；实测：建图中按「📌 记录当前位置」→ 保存地图 → 进导航看点位列表里有、导航过去位置对
+-4. **导航改用 VIO 融合结果**（用户 11-01 定的方向）：**代码已写完、本机编译过、已提交（`0819a25`）、没上机器人**（见「11-01 晚」一节）。上机器人前先走一段有回访的路线（矩形回到起点）验证闭合误差和局部回环；出问题 `odom_source: ekf` 重启 base 回退
 -3. 原地转时 lio 和 VIO 的车体平移对不上（lio 偏离 0.97m、VIO 0.39m，按「驱动轮在前、base_link 在前轴后 0.25m」应该 0.5m）：量 IMU（底盘主板）位置、确认 base_link 到底在哪
 -2. 人多时 lio 退化（用户反馈）：见 11-01 第一节最后
 -1. 10-30 bridge 新协议、`/robot/imu`、`/imu_odom` 已在实车跑过（10-31 冒烟测试 lio/ekf 正常）
@@ -41,6 +508,56 @@
 4. 剩下的 CPU 大头：rosbridge（网页开着 ~100%，网页 `/tf` 订阅没节流）、person_tracker ~80%
 5. 机器人时间：没 RTC、NTP 没生效，重启后回到 2000-01-01（10-26 用 `sudo date -s` 手动设过）。后端开机自启：10-27 已装（见 10-27 一节）
 6. 跑 v3 模型转换（Softmax 放 BPU），目标 50ms/帧；实际环境拍照重新校准正式版模型
+
+## 2026-11-02：云 ECS 上起了 EMQX、机器人 4G 方案
+
+### ECS（`i-bp126b3r9xltdbiti0d3`，120.26.9.98）
+- **本机 `ssh root@120.26.9.98` 已能免密登录**（公钥已加）。`workbench` CLI 装了（v1.0.4，`/usr/local/bin/workbench`）、Claude Skill 也装了，但**没配阿里云凭证**（`~/.workbench/config.json` 不存在），现在都走 ssh
+- docker 29.9.2，`/etc/docker/daemon.json` 已配镜像加速（阿里云 + 几个公共镜像）
+- EMQX：`docker run -d --name emqx --restart unless-stopped -p 1883:1883 -p 8883:8883 -p 8083:8083 -p 18083:18083 -v emqx_data:/opt/emqx/data -v emqx_log:/opt/emqx/log emqx/emqx:5.8.6`，在跑（`docker exec emqx emqx ctl status`）。安全组已放行，本机到 1883/8883/8083/18083 都通；系统 ufw 没开
+- **安全问题，没处理完**：
+  - MQTT 没有认证（`emqx ctl conf show authentication` 为 `[]`），公网谁都能连 1883 收发
+  - 管理后台 21:4x 还能用默认 `admin`/`public` 登录，之后**被人改了密码**，不是 `public` 也不是用户打算用的那个。用户还没确认是不是自己在网页上改的；不是的话说明有人进过后台，18083 要先在安全组里只放行自己的 IP
+  - 用户已经定了后台密码和 MQTT 账号用什么（**仓库是公开的，密码别写进这里**）。后台密码规则要两类字符（字母 / 数字 / 特殊字符），纯字母会被拒（`emqx ctl admins passwd` 报 Bad password）。MQTT 打算加「内置数据库 + 用户名密码」认证器（REST：`POST /api/v5/authentication`，再 `POST /api/v5/authentication/password_based:built_in_database/users`），需要先拿到后台密码
+  - 正式用 8883（TLS），1883 测完关掉
+- 自测：ECS 上 `apt install -y mosquitto-clients`，`mosquitto_sub -h 127.0.0.1 -t 'robot/max-001/#' -v` / `mosquitto_pub ...`（还没跑过）
+
+### 机器人 4G（方案定了，硬件还没到）
+- 目的：机器人不靠 Wi-Fi 也能主动连 ECS 走控制指令。4G 没有公网 IP，按原设计机器人主动连 MQTT 不受影响；ssh 进机器人要反向隧道（ECS 上 WireGuard 或 `autossh -R`）
+- 机器人内核（RDK X5，6.1.83）4G 驱动都有（模块）：`cdc_ether` `rndis_host` `cdc_ncm` `cdc_mbim` `qmi_wwan` `cdc-wdm` `option` `usb_wwan` `ppp_generic`。没装 ModemManager / `qmicli`，apt 里有（用 ECM 模式不需要）
+- 用户看中的是淘宝「移远 EC20 Cat4 USB 接口」。下单前要问商家：型号后缀是 `EC20CE...`（国内全网通）、全新不是拆机、转接板有 SIM 槽 + 天线座 + 供电、送两根天线、出厂 USB 模式（EC20 多半是 QMI，要 `AT+QCFG="usbnet",1` 切 ECM）、不锁频锁卡。备选 EC200U-CN（Cat1，一般出厂 ECM）
+- SIM：别买定向流量卡；注意机卡绑定；流量估算 1Hz 状态 ~300B/s，一个月 <1GB
+- 接的时候注意：机器人上已有 `usb0` `usb1`（板子自带的 USB 设备模式网卡，DOWN），4G 网卡名可能是 `usb2`/`eth1`；默认路由现在走 `wlan0`（metric 600），`eth0` 没网关（对的）；USB 已经挂了 2 个相机、声卡、CP210x、CH340，4G 要接带电源的 Hub 或单独供电（峰值 ~2A）；天线放车身外面
+- 到货后：识别模块 → 切 ECM → NetworkManager 配 metric（Wi-Fi 和 4G 谁优先）→ 测连 ECS 8883
+
+### 其他
+- 11-02 21:51 机器人重启过一次（原因没查），之后时间是对的；后端是不是自己起来了没看
+- 11-03 写这份文档时本机 `enp3s0` 又是 DOWN（link 断了，不是没 IP），机器人连不上：先查网线 / 机器人有没有开机
+
+## 2026-11-01 晚：融合里程计接导航、建图时记录点位
+
+### 融合里程计 `fusion_odom` 接导航（11-01 04:5x 写的，**已在 `0819a25 整合一下` 提交**，本机编译过，没上机器人）
+- 改名：`vio_node` → `fusion_odom_node`（节点名 `fusion_odom`），`config/vio.yaml` → `config/fusion_odom.yaml`。话题、服务跟着改：`/vio_odom` → `/fusion_odom`（**有订阅才发**）、`/vio/state` → `/fusion/state`、`/vio/tracks/compressed` → `/fusion/tracks/compressed`、`/vio/reset` → `/fusion/reset`。下面「11-01」一节还是旧名字。停节点用 `pidof fusion_odom_node`
+- 新参数 `nav_output`（launch 里按 `odom_source` 给）：每帧把最新关键帧用 IMU 推到最新 IMU 时刻，再接上 lio 到最新的相对运动（`estimator.hpp` 新加 `latest_kf` / `lio_delta`），发平面 odom 到 `/lio_ekf_odom`（**名字沿用，Nav2、bridge 不用改**）+ TF `lio_odom→base_footprint`，twist 在车体系。300ms 没新结果就按原位置、零速度发一次保活（`nav_keepalive`，100ms 定时器）。VIO 重新初始化时导航位姿从上一个位置接着走，不跳
+- `robot.launch.py` / `launch_config.yaml`：
+  - `odom_source: ekf | fusion | raw`，**默认已改成 fusion**；`vio` 是旧名字，同 fusion。没装 `robot_vio` 或没有 `~/max_robot/calib/vio_camera_info.yaml` 就自动退回 ekf（launch 打印一行）
+  - fusion 模式下 lio_ekf 默认不起；`compare_odom: true`（或 `compare_odom:=true`）时起，改发 `/lio_ekf_odom_ekf`、不发 TF，`fg_odom` 也只在这时起。平时关掉省 ~30% CPU
+  - `lio_slam_node` 只在 `raw` 时发 TF
+- 同一批（也在 `0819a25`）还有：`vio_replay.cpp`、几个脚本（`odom_align.py`、`cam_imu_calib.py`、`cam_mount.py`、`record_vio_data.py`）跟着改名；仓库根 `ROS2源码.zip` 删了。`ros_ws/src/3rdparty/spdlog` 在 git 里是子模块指针（`b849221` 加的），`git status` 显示 ` ?` 是子模块里有未跟踪文件，别动
+- **风险**：默认值已经是 fusion，下次 `redeploy.sh robot_vio robot_nav` 后导航就直接用它。闭合误差、原地转平移对不上（下面 -3）都还没解决，上机器人前先决定默认是不是先留 ekf
+- 上机器人：`bash rsync.sh`，机器人上 `redeploy.sh robot_vio robot_nav`（robot_vio 编 4~6min）；看 `/fusion/state`、`ros2 run tf2_ros tf2_echo lio_odom base_footprint`
+
+### 建图时记录点位（网页 + REST，本机测过，没上机器人）
+用户要求：点位不再等建完图后在地图上手动标，改成建图时车开到哪里就记下，网页留接口和按键。
+- 网页：建图模式下控制页「保存地图」下面新增「记录点位」：填点名（空 = 自动编号「点1」「点2」…）→「📌 记录当前位置」，记的是 TF `map→base_footprint`（位置 + 朝向）；列表可删；保存地图时提示存了几个点。进导航后这些点在点位列表里，能导航、排巡逻路线
+- REST（要登录，只能在建图模式下记，否则 409；没 TF 503；重名 400）：
+  - `POST /api/mapping/points {"name": "门口", "note": ""}`（name 可空）
+  - `GET /api/mapping/points`、`DELETE /api/mapping/points/{id或名字}`
+  - `POST /api/mapping/save` 返回多了 `points`（合并的点数）、`points_error`（合并失败原因，地图本身已存好）
+- 存储（`annot_store.py`）：建图时还没有地图文件，点先记在 `annotations_dir/_mapping_draft.annot.json`（后端重启不丢）。保存地图时 `merge_points` 按名字并进 `<地图>.annot.json`：同名覆盖坐标、保留原点 id，地图里别的点不动。保存后草稿不清，同一次建图可以多次保存 / 换名保存；**下一次「建图」（`/api/mapping/start`）才清空**（新的坐标系）
+- 代码：`backend/annot_store.py`（`DRAFT_ID`、`clear_points`、`merge_points`）、`backend/routers/stack.py`（建图接口）、`frontend/src/components/ControlPanel.vue`、`frontend/src/lib/api.js`、`backend/static`（已 `npm run build`）、`web/README.md`
+- 测试：`backend/tests/test_mapping_points.py` 6 个（自动编号、重名 / 没 TF / 不在建图、删除、保存合并 + 再存不重复、覆盖同名保留别的点、开始建图清空），后端共 122 个全过（`bash backend/tests/run.sh`）
+- **没做**：ROS 服务接口（现在只有 REST；要的话照 `points_server.py` 加一个）；建图时地图上不显示记录的点（只在控制页列表里）；没有键盘快捷键
 
 ## 2026-11-01：自研 VIO `robot_vio`（朝天相机 + 底盘 IMU + lio 紧耦合因子图）
 
@@ -499,7 +1016,7 @@ curl -s -H "$H" -X POST $R/api/v1/estop
 
 已定：**在自己的 ECS 上用 docker 自建 EMQX**（不用阿里云 IoT 平台）；目前只有一台机器人；云上**不做**实时视频和远程遥控。
 
-ECS：阿里云华东1（杭州），实例 `i-bp126b3r9xltdbiti0d3`，Ubuntu 22.04，2 核 4G，40G ESSD，公网 IP **120.26.9.98**（非弹性 IP，释放重建会变），私网 172.23.98.134，100Mbps 峰值按流量计费，已装 docker 扩展。10-23 新建，**还没登录过**。
+ECS：阿里云华东1（杭州），实例 `i-bp126b3r9xltdbiti0d3`，Ubuntu 22.04，2 核 4G，40G ESSD，公网 IP **120.26.9.98**（非弹性 IP，释放重建会变），私网 172.23.98.134，100Mbps 峰值按流量计费，已装 docker 扩展。10-23 新建。**11-02 进展（能 ssh、EMQX 已起、下面第 1、2 步已做）见「11-02」一节**。
 
 10-23 测试结果：
 - 本机 → ECS：ping 通，0 丢包，延迟 31~121ms（平均 58）；端口只有 22 通，80/443/1883/8883/8083/18083 都不通（EMQX 没装 / 安全组没放行）

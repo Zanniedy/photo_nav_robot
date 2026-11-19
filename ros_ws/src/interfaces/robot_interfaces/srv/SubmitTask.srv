@@ -1,0 +1,8 @@
+string request_id
+string task_type
+string target
+string parameters_json
+---
+bool accepted
+string task_id
+string reason
