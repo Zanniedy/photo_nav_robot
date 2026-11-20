@@ -1,53 +1,9 @@
-amcl:
-  ros__parameters:
-    use_sim_time: True
-    alpha1: 0.2
-    alpha2: 0.2
-    alpha3: 0.2
-    alpha4: 0.2
-    alpha5: 0.2
-    base_frame_id: "base_footprint"
-    beam_skip_distance: 0.5
-    beam_skip_error_threshold: 0.9
-    beam_skip_threshold: 0.3
-    do_beamskip: false
-    global_frame_id: "map"
-    lambda_short: 0.1
-    laser_likelihood_max_dist: 2.0
-    laser_max_range: 12.0
-    laser_min_range: -1.0
-    laser_model_type: "likelihood_field"
-    max_beams: 60
-    max_particles: 2000
-    min_particles: 500
-    odom_frame_id: "lio_odom"
-    pf_err: 0.05
-    pf_z: 0.99
-    recovery_alpha_fast: 0.0
-    recovery_alpha_slow: 0.0
-    resample_interval: 1
-    robot_model_type: "nav2_amcl::DifferentialMotionModel"
-    save_pose_rate: 0.5
-    sigma_hit: 0.2
-    tf_broadcast: true
-    transform_tolerance: 1.0
-    update_min_a: 0.2
-    update_min_d: 0.25
-    z_hit: 0.5
-    z_max: 0.05
-    z_rand: 0.5
-    z_short: 0.05
-    scan_topic: scan
-    # 建图从出生点开始，map 原点即出生点；换出生点需改这里或在 rviz 用 2D Pose Estimate
-    set_initial_pose: true
-    initial_pose: {x: 0.0, y: 0.0, z: 0.0, yaw: 0.0}
-
 bt_navigator:
   ros__parameters:
     use_sim_time: False
     global_frame: map
     robot_base_frame: base_footprint
-    odom_topic: /lio_ekf_odom
+    odom_topic: /processing/odometry
     bt_loop_duration: 10
     default_server_timeout: 1000   # ms，BT 等 action server 确认的时间。20 在板子负载 10+ 时全超时（10-26），bt_navigator 直接挂掉
     wait_for_service_timeout: 1000
@@ -330,8 +286,7 @@ local_costmap:
       height: 3
       resolution: 0.05
       robot_radius: 0.28
-      # 2D 单线雷达用 ObstacleLayer 即可。原 VoxelLayer 的 z 范围 16*0.05=0.8m，
-      # 雷达装在 0.8m 高，传感器原点出界导致不能 raytrace
+      # MID-70 点云由 real_navigation.launch.py 转成 /scan 后提供给 ObstacleLayer。
       plugins: ["obstacle_layer", "inflation_layer"]
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
@@ -476,7 +431,7 @@ velocity_smoother:
     min_velocity: [-0.26, 0.0, -1.0]
     max_accel: [2.5, 0.0, 3.2]
     max_decel: [-2.5, 0.0, -3.2]
-    odom_topic: "/lio_ekf_odom"
+    odom_topic: "/processing/odometry"
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]
     velocity_timeout: 1.0

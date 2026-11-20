@@ -1,0 +1,21 @@
+host: "0.0.0.0"
+port: 8765
+maps_root: "~/max_robot/maps"
+apk_path: "~/max_robot/Max_robot.apk"
+calibration_file: "~/max_robot/config/extrinsics_valid.yaml"
+
+# 手机摇杆限幅与看门狗超时
+max_vx: 0.35
+max_wz: 0.80
+teleop_timeout_s: 0.30
+
+# 下行推送频率（低开销配置）
+status_hz: 4.0
+map_interval_s: 3.0
+
+# 3D 点云转 2D 栅格切片参数（与 map_3d_to_2d 一致）
+slice:
+  ground_z: 0.0
+  z_min: 0.10
+  z_max: 1.50
+  resolution: 0.05

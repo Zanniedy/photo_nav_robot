@@ -9,6 +9,8 @@
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>livox_ros2_driver</exec_depend>
+  <exec_depend>robot_bridge</exec_depend>
   <exec_depend>robot_input</exec_depend>
   <exec_depend>robot_remote</exec_depend>
   <exec_depend>zhao_lio_ros2</exec_depend>

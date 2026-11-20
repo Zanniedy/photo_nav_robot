@@ -12,16 +12,22 @@ from tf2_ros import Buffer, TransformException, TransformListener
 class ComputePathToGoal(Node):
     def __init__(self):
         super().__init__('compute_path_to_goal')
-        self.declare_parameter('global_frame', 'lio_odom')
-        self.declare_parameter('robot_base_frame', 'imu_link')
+        self.declare_parameter('global_frame', 'map')
+        self.declare_parameter('robot_base_frame', 'base_footprint')
+        self.declare_parameter('goal_topic', '/goal_pose')
+        self.declare_parameter('path_topic', '/planning/global_path')
+        self.declare_parameter('action_name', 'compute_path_to_pose')
         self.global_frame = self.get_parameter('global_frame').value
         self.robot_base_frame = self.get_parameter('robot_base_frame').value
+        self.goal_topic = self.get_parameter('goal_topic').value
+        self.path_topic = self.get_parameter('path_topic').value
+        self.action_name = self.get_parameter('action_name').value
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
-        self.action_client = ActionClient(self, ComputePathToPose, 'compute_path_to_pose')
-        self.path_publisher = self.create_publisher(Path, 'plan', 10)
+        self.action_client = ActionClient(self, ComputePathToPose, self.action_name)
+        self.path_publisher = self.create_publisher(Path, self.path_topic, 10)
         self.goal_subscription = self.create_subscription(
-            PoseStamped, 'goal_pose', self.goal_callback, 10)
+            PoseStamped, self.goal_topic, self.goal_callback, 10)
         self.request_in_flight = False
 
     def goal_callback(self, goal):

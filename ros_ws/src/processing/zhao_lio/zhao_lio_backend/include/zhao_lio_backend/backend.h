@@ -90,6 +90,9 @@ class Backend {
   bool load_map(const std::string& path, std::string* error);
   bool save_map(const std::string& dir, std::string* error) const;
 
+  // Seed the current odometry frame with a trusted map-frame pose and retry localization.
+  void set_initial_pose(const Pose& T_map_odom);
+
   // One odometry result: body pose in the odometry frame and the scan in the odometry frame.
   // `session` must change whenever the front end restarts its odometry frame. `up_odom` is the
   // front end's current estimate of the up direction (-gravity) in the odometry frame.

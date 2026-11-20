@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """真机定位安全闸门。
 
-导航栈只有在 map_localizer 报告 tracking 后才由 lifecycle manager 启动。
+导航栈只有在 Zhao-LIO-X5 后端报告 localized/normal 后才由 lifecycle manager 启动。
 速度命令也必须经过本节点；定位丢失、导航栈未启动或命令超时都会输出零速。
 """
 
@@ -12,6 +12,7 @@ import rclpy
 from geometry_msgs.msg import Twist
 from nav2_msgs.srv import ManageLifecycleNodes
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 
 
@@ -22,6 +23,34 @@ def zero_twist():
     return Twist()
 
 
+def parse_localization_state(raw: str) -> tuple[str, bool, str]:
+    text = (raw or '').strip()
+    trusted = True
+    try:
+        payload = json.loads(text)
+        if not isinstance(payload, dict):
+            raise ValueError('not object')
+        state = str(payload.get('state', 'lost')).lower()
+        reason = str(payload.get('why', ''))
+        if payload.get('trusted') is False:
+            trusted = False
+    except (TypeError, ValueError, json.JSONDecodeError):
+        words = text.lower().split()
+        state = words[0] if words else 'lost'
+        reason = text
+        if 'untrusted' in words:
+            trusted = False
+    return state, (trusted and state in LOCALIZED_STATES), reason
+
+
+def is_state_fresh(last_state_time: float, now: float, state_timeout: float) -> bool:
+    if last_state_time <= 0.0:
+        return False
+    if state_timeout <= 0.0:
+        return True
+    return (now - last_state_time) <= state_timeout
+
+
 class LocalizationGateNode(Node):
     def __init__(self):
         super().__init__('localization_gate')
@@ -30,7 +59,8 @@ class LocalizationGateNode(Node):
         self.declare_parameter('output_cmd_vel_topic', '/cmd_vel')
         self.declare_parameter('lifecycle_service', '/lifecycle_manager_navigation/manage_nodes')
         self.declare_parameter('cmd_timeout', 0.5)
-        self.declare_parameter('state_timeout', 2.0)
+        self.declare_parameter('state_timeout', -1.0)
+        self.declare_parameter('state_transient_local', False)
         self.declare_parameter('publish_rate', 20.0)
 
         state_topic = self.get_parameter('state_topic').value
@@ -38,7 +68,15 @@ class LocalizationGateNode(Node):
         output_topic = self.get_parameter('output_cmd_vel_topic').value
         service_name = self.get_parameter('lifecycle_service').value
         self.cmd_timeout = float(self.get_parameter('cmd_timeout').value)
-        self.state_timeout = float(self.get_parameter('state_timeout').value)
+        is_backend_latched = (
+            bool(self.get_parameter('state_transient_local').value)
+            or state_topic == '/zhao_lio/backend/state'
+        )
+        raw_timeout = float(self.get_parameter('state_timeout').value)
+        if raw_timeout < 0.0:
+            self.state_timeout = 0.0 if is_backend_latched else 2.0
+        else:
+            self.state_timeout = raw_timeout
 
         self._state = 'lost'
         self._state_reason = '等待定位状态'
@@ -52,7 +90,15 @@ class LocalizationGateNode(Node):
         self._lifecycle_command = None
         self._desired_nav = False
 
-        self.state_sub = self.create_subscription(String, state_topic, self._on_state, 10)
+        state_qos = (
+            QoSProfile(
+                depth=1,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                reliability=ReliabilityPolicy.RELIABLE,
+            )
+            if is_backend_latched else 10
+        )
+        self.state_sub = self.create_subscription(String, state_topic, self._on_state, state_qos)
         self.cmd_sub = self.create_subscription(Twist, input_topic, self._on_cmd, 10)
         self.cmd_pub = self.create_publisher(Twist, output_topic, 10)
         self.status_pub = self.create_publisher(String, '/localization_gate/status', 10)
@@ -64,16 +110,7 @@ class LocalizationGateNode(Node):
             '初始状态 LOST，等待定位通过')
 
     def _on_state(self, message):
-        try:
-            payload = json.loads(message.data)
-            state = str(payload.get('state', 'lost')).lower()
-            reason = str(payload.get('why', ''))
-        except (TypeError, ValueError, json.JSONDecodeError):
-            words = message.data.strip().split()
-            state = words[0].lower() if words else 'lost'
-            reason = message.data.strip()
-
-        localized = state in LOCALIZED_STATES
+        state, localized, reason = parse_localization_state(message.data)
         changed = localized != self._localized or state != self._state
         self._state = state
         self._state_reason = reason
@@ -146,7 +183,7 @@ class LocalizationGateNode(Node):
 
     def _tick(self):
         now = time.monotonic()
-        state_fresh = self._last_state_time > 0.0 and now - self._last_state_time <= self.state_timeout
+        state_fresh = is_state_fresh(self._last_state_time, now, self.state_timeout)
         if not state_fresh:
             self._localized = False
             self._desired_nav = False

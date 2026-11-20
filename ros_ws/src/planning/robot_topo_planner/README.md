@@ -55,11 +55,10 @@
 ```bash
 source /opt/ros/humble/setup.bash
 cd ros_ws
-colcon build --packages-select robot_topo_planner robot_nav robot_vio \
+colcon build --packages-select robot_topo_planner robot_nav \
   --cmake-args -DPython3_EXECUTABLE=/usr/bin/python3
 source install/setup.bash
 ctest --test-dir build/robot_topo_planner --output-on-failure
-build/robot_vio/test_vio_estimator
 ```
 
 `topo_map_benchmark` 在 `BUILD_TESTING=ON` 时生成，读取普通 trinary 地图图像，固定采用

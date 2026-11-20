@@ -78,6 +78,18 @@ std::string fmt(const char* f, ...) {
 Backend::Backend(const BackendParams& p) : p_(p), sc_db_(p.sc) {}
 Backend::~Backend() = default;
 
+void Backend::set_initial_pose(const Pose& T_map_odom) {
+  T_map_odom_ = normalized(T_map_odom);
+  p_.initial_pose = T_map_odom_;
+  p_.has_initial_pose = true;
+  state_ = State::kInitializing;
+  conflicts_ = 0;
+  reloc_failures_ = 0;
+  waiting_reset_ = false;
+  ever_trusted_ = false;
+  log("manual initial pose accepted; retrying localization");
+}
+
 void Backend::log(const std::string& msg) const {
   if (log_cb_) log_cb_(msg);
   else std::fprintf(stderr, "[backend] %s\n", msg.c_str());

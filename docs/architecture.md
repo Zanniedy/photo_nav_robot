@@ -15,8 +15,8 @@
 | 层 | 当前内容 | 后续职责 |
 |---|---|---|
 | input | robot_bridge、robot_input、驱动 | 采集、统一时基、数据检查，不负责定位或规划 |
-| processing | zhao_lio、robot_vio、person_locator | zhao_lio 为当前主算法；旧视觉与感知保留 |
-| planning | robot_nav、robot_topo_planner | 全局/局部规划、任务执行；robot_nav 旧混合实现暂保留 |
+| processing | zhao_lio、person_locator | zhao_lio 为当前唯一定位后端；感知模块独立保留 |
+| planning | robot_nav、robot_control、robot_topo_planner | PGM 全局规划、点云局部规划、速度参考和任务执行；robot_nav 旧混合实现暂保留 |
 | remote | robot_remote | 外部任务接入、回执、状态；后续接 HTTP/MQTT 等传输 |
 | application | web、led_display | 网页、语音、巡逻/人员交互 |
 | interfaces | robot_interfaces | 跨层消息、服务、动作契约 |
@@ -34,7 +34,7 @@
 | `/input/lidar` | sensor_msgs/PointCloud2 | 已实现，包含逐点时间 |
 | `/input/status` | diagnostic_msgs/DiagnosticArray | 已实现，不把近似同步标成硬件同步 |
 | `/input/reset_time` | std_srvs/Trigger | 已实现；使用前停止下游，之后重置估计器 |
-| `/processing/odometry` | nav_msgs/Odometry | 已配置 zhao_lio 输出映射，默认关闭，未实测 |
+| `/processing/odometry` | nav_msgs/Odometry | `real_navigation.launch.py` 中由 Zhao-LIO 前端输出，作为 Nav2 里程计输入 |
 | `/processing/status` | diagnostic_msgs/DiagnosticArray | 预留 |
 | `/planning/navigate_to_pose` | nav2_msgs/NavigateToPose | 预留，不自动映射到已有 Nav2 |
 | `/planning/path` | nav_msgs/Path | 预留 |
@@ -63,7 +63,7 @@ ros2 service call /remote/submit_task robot_interfaces/srv/SubmitTask \
 | 旧包 | 新层 |
 |---|---|
 | robot_bridge | input |
-| robot_vio、person_locator | processing |
+| person_locator | processing |
 | robot_nav、robot_topo_planner | planning |
 | web、led_display | application |
 | robot_interfaces | interfaces |
@@ -71,7 +71,7 @@ ros2 service call /remote/submit_task robot_interfaces/srv/SubmitTask \
 | task、utils | legacy |
 | sllidar_ros2 | input/drivers |
 
-`HANDOFF.md` 和 `experiments/` 中的历史路径保留为当时记录，不批量重写实验日志。活跃源码、Web service、脚本和包内使用说明已更新路径。旧 `build/install/log` 留在原处；新构建使用 `build_mid70/install_mid70/log_mid70`，避免 CMake 缓存指向搬迁前源码。
+`HANDOFF.md` 顶部维护当前运行事实，后半部分保留历史路径和实验记录，不批量重写实验日志。活跃源码、Web service、脚本和包内使用说明已更新路径。旧 `build/install/log` 留在原处；新构建使用 `build_mid70/install_mid70/log_mid70`，避免 CMake 缓存指向搬迁前源码。
 
 迁移到机器人时：
 

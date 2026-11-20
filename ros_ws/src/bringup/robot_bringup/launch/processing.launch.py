@@ -51,15 +51,22 @@ def launch_processing(context):
     backend_config = os.path.expanduser(LaunchConfiguration('backend_config').perform(context))
     backend_mode = LaunchConfiguration('backend_mode').perform(context)
     backend_map_path = os.path.expanduser(LaunchConfiguration('backend_map_path').perform(context))
+    backend_save_dir = LaunchConfiguration('backend_save_dir').perform(context).strip()
+    map_publish_period = LaunchConfiguration('map_publish_period').perform(context).strip()
     publish_tf = LaunchConfiguration('publish_tf').perform(context).lower() == 'true'
     params = [config, calibration]
     if backend_config:
         params.append(backend_config)
-    params.append({
+    overrides = {
         'publish_tf': publish_tf,
         'backend.mode': backend_mode,
         'backend.map_path': backend_map_path,
-    })
+    }
+    if backend_save_dir:
+        overrides['backend.save_dir'] = os.path.expanduser(backend_save_dir)
+    if map_publish_period:
+        overrides['map_publish_period'] = float(map_publish_period)
+    params.append(overrides)
     return [Node(
         package='zhao_lio_ros2', executable='zhao_lio_node', name='zhao_lio',
         output='screen', parameters=params,
@@ -81,6 +88,10 @@ def generate_launch_description():
                               description='mapping | localization | 空字符串关闭后端'),
         DeclareLaunchArgument('backend_map_path', default_value='',
                               description='3D 地图包目录或 PCD 路径'),
+        DeclareLaunchArgument('backend_save_dir', default_value='',
+                              description='mapping 模式地图包输出目录（空则沿用配置文件）'),
+        DeclareLaunchArgument('map_publish_period', default_value='',
+                              description='/zhao_lio/map 发布周期秒（空则沿用配置文件）'),
         DeclareLaunchArgument('publish_tf', default_value='false', choices=['true', 'false']),
         OpaqueFunction(function=launch_processing),
     ])

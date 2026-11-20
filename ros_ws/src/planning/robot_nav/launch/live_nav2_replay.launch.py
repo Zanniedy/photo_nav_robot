@@ -20,6 +20,7 @@ def generate_launch_description():
     launch_rviz = LaunchConfiguration('rviz')
     max_range = LaunchConfiguration('max_range')
     max_update_range = LaunchConfiguration('max_update_range')
+    resolution = LaunchConfiguration('resolution')
 
     planner_server = LifecycleNode(
         package='nav2_planner',
@@ -67,12 +68,14 @@ def generate_launch_description():
         DeclareLaunchArgument('rviz', default_value='true'),
         DeclareLaunchArgument('max_range', default_value='20.0'),
         DeclareLaunchArgument('max_update_range', default_value='8.0'),
+        DeclareLaunchArgument('resolution', default_value='0.10'),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(replay_share),
             launch_arguments={
                 'bag': bag,
                 'rate': rate,
                 'rviz': 'false',
+                'resolution': resolution,
                 'max_range': max_range,
                 'max_update_range': max_update_range,
             }.items(),

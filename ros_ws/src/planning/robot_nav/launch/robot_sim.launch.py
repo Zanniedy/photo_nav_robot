@@ -46,7 +46,7 @@ def generate_launch_description():
     world        = LaunchConfiguration('world')
     slam         = LaunchConfiguration('slam')
 
-    odom_source = cfg['robot']['odom_source']
+    odom_source = 'raw'
     for arg in sys.argv:
         if arg.startswith('odom_source:='):
             odom_source = arg.split(':=', 1)[1]
@@ -113,7 +113,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('use_sim_time',  default_value=default_use_sim),
         DeclareLaunchArgument('world',         default_value=default_world),
-        DeclareLaunchArgument('odom_source',   default_value=cfg['robot']['odom_source'],
+        DeclareLaunchArgument('odom_source',   default_value='raw',
                               description='slam_toolbox 里程计来源: ekf | raw'),
         DeclareLaunchArgument('slam',          default_value=default_slam,
                               description='true=建图，false=不启动slam_toolbox'),

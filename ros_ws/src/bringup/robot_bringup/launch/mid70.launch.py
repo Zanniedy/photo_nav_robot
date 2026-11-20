@@ -6,13 +6,17 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def launch_nodes(context):
     config = LaunchConfiguration('input_config').perform(context)
     start_lidar = LaunchConfiguration('start_lidar').perform(context).lower() == 'true'
     start_bridge = LaunchConfiguration('start_bridge').perform(context).lower() == 'true'
+    start_remote = LaunchConfiguration('start_remote').perform(context).lower() == 'true'
     drive_cmd_vel = LaunchConfiguration('drive_cmd_vel').perform(context)
+    cmd_wz_closed_loop = LaunchConfiguration('cmd_wz_closed_loop')
+    cmd_vx_adapt = LaunchConfiguration('cmd_vx_adapt')
     nodes = []
     if start_lidar:
         driver_config = os.path.expanduser(LaunchConfiguration('driver_config').perform(context))
@@ -39,13 +43,19 @@ def launch_nodes(context):
             bridge_config = os.path.join(get_package_share_directory('robot_bridge'), 'config', 'serial.yaml')
         nodes.append(Node(
             package='robot_bridge', executable='robot_bridge_node', output='screen',
-            parameters=[{'config_path': bridge_config, 'use_sim_time': False}],
+            parameters=[{
+                'config_path': bridge_config,
+                'use_sim_time': False,
+                'cmd_wz_closed_loop': ParameterValue(cmd_wz_closed_loop, value_type=bool),
+                'cmd_vx_adapt': ParameterValue(cmd_vx_adapt, value_type=bool),
+            }],
             remappings=[('cmd_vel', drive_cmd_vel)]))
-    nodes.extend([
+    nodes.append(
         Node(package='robot_input', executable='input_node', name='robot_input',
-             output='screen', parameters=[config]),
-        Node(package='robot_remote', executable='remote_node', output='screen'),
-    ])
+             output='screen', parameters=[config])
+    )
+    if start_remote:
+        nodes.append(Node(package='robot_remote', executable='remote_node', output='screen'))
     return nodes
 
 
@@ -57,8 +67,13 @@ def generate_launch_description():
         DeclareLaunchArgument('bridge_config', default_value=''),
         DeclareLaunchArgument('start_lidar', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('start_bridge', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('start_remote', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('confirm_chassis_io', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('drive_cmd_vel', default_value='/mid70/disabled_cmd_vel',
                               description='底盘实际接收的速度话题；默认禁用，真机安全模式使用 /cmd_vel'),
+        DeclareLaunchArgument('cmd_wz_closed_loop', default_value='true',
+                              choices=['true', 'false']),
+        DeclareLaunchArgument('cmd_vx_adapt', default_value='true',
+                              choices=['true', 'false']),
         OpaqueFunction(function=launch_nodes),
     ])

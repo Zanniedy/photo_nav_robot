@@ -1,0 +1,167 @@
+"""独立的实时 LIO 重定位和安全导航入口。
+
+先启动 robot_bringup/mid70_hardware.launch.py，再启动本文件。
+后端默认从 INITIALIZING/LOST 开始自动匹配先验 3D 地图；RViz 的
+2D Pose Estimate 会发布 /initialpose，作为可信初始位姿辅助下一帧匹配。
+"""
+
+import os
+
+import yaml
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+def launch_support_nodes(context):
+    calibration_file = os.path.expanduser(
+        LaunchConfiguration('calibration_file').perform(context))
+    with open(calibration_file, encoding='utf-8') as stream:
+        calibration = yaml.safe_load(stream)['calibration']
+    translation = calibration['translation_m']
+    quaternion = calibration['quaternion_xyzw']
+
+    return [
+        Node(
+            package='tf2_ros',
+            executable='static_transform_publisher',
+            name='base_link_to_base_footprint',
+            arguments=['0', '0', '-0.9', '0', '0', '0', '1',
+                       'base_link', 'base_footprint'],
+            output='screen',
+        ),
+        Node(
+            package='tf2_ros',
+            executable='static_transform_publisher',
+            name='imu_link_to_base_link',
+            arguments=['0', '0', '0', '0', '0', '0', '1',
+                       'imu_link', 'base_link'],
+            output='screen',
+        ),
+        Node(
+            package='tf2_ros',
+            executable='static_transform_publisher',
+            name='imu_link_to_mid70_link',
+            arguments=[*(str(value) for value in translation),
+                       *(str(value) for value in quaternion),
+                       'imu_link', 'mid70_link'],
+            output='screen',
+        ),
+        Node(
+            package='robot_nav',
+            executable='pointcloud_to_laserscan_direct.py',
+            name='mid70_scan_projection',
+            output='screen',
+            parameters=[{
+                'input_topic': '/input/lidar',
+                'output_topic': '/scan',
+                'min_range': 0.25,
+                'max_range': 12.0,
+                'min_height': -1.5,
+                'max_height': 1.5,
+            }],
+        ),
+    ]
+
+
+def generate_launch_description():
+    nav_share = get_package_share_directory('robot_nav')
+    bringup_share = get_package_share_directory('robot_bringup')
+    zhao_share = get_package_share_directory('zhao_lio_ros2')
+    control_share = get_package_share_directory('robot_control')
+    processing_launch = os.path.join(bringup_share, 'launch', 'processing.launch.py')
+    nav2_launch = os.path.join(nav_share, 'launch', 'nav2.launch.py')
+
+    map_path = LaunchConfiguration('map')
+    calibration_file = LaunchConfiguration('calibration_file')
+    processing_config = LaunchConfiguration('processing_config')
+    backend_config = LaunchConfiguration('backend_config')
+    backend_map_path = LaunchConfiguration('backend_map_path')
+    launch_rviz = LaunchConfiguration('launch_rviz')
+    enable_custom_control = LaunchConfiguration('enable_custom_control')
+
+    processing = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(processing_launch),
+        launch_arguments={
+            'enabled': 'true',
+            'calibration_file': calibration_file,
+            'processing_config': processing_config,
+            'backend_config': backend_config,
+            'backend_mode': 'localization',
+            'backend_map_path': backend_map_path,
+            'publish_tf': 'true',
+        }.items(),
+    )
+    navigation = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(nav2_launch),
+        launch_arguments={
+            'use_sim_time': 'false',
+            'map': map_path,
+            'safety_gate': 'true',
+            'localization_state_topic': '/zhao_lio/backend/state',
+            'launch_rviz': launch_rviz,
+        }.items(),
+    )
+    global_path = Node(
+        package='robot_nav', executable='compute_path_to_goal.py',
+        name='global_path_bridge', output='screen',
+        parameters=[{
+            'global_frame': 'map',
+            'robot_base_frame': 'base_footprint',
+            'goal_topic': '/goal_pose',
+            'path_topic': '/planning/global_path',
+            'action_name': 'compute_path_to_pose',
+        }],
+        condition=IfCondition(enable_custom_control),
+    )
+    local_control = Node(
+        package='robot_control', executable='local_path_controller.py',
+        name='local_path_controller', output='screen',
+        parameters=[os.path.join(control_share, 'config', 'control.yaml'), {
+            'global_frame': 'map',
+            'base_frame': 'base_footprint',
+            'global_path_topic': '/planning/global_path',
+            'local_path_topic': '/planning/local_path',
+            'cmd_topic': '/localization_gate/input_cmd_vel',
+            'scan_topic': '/scan',
+            'odom_topic': '/processing/odometry',
+        }],
+        condition=IfCondition(enable_custom_control),
+    )
+
+    return LaunchDescription([
+        DeclareLaunchArgument(
+            'map',
+            default_value=os.path.join(nav_share, 'maps', 'map_20261012_112835.yaml'),
+            description='Nav2 规划用二维地图，不参与 3D 重定位',
+        ),
+        DeclareLaunchArgument(
+            'calibration_file',
+            default_value=os.path.join(bringup_share, 'config', 'extrinsics.example.yaml'),
+        ),
+        DeclareLaunchArgument(
+            'processing_config',
+            default_value=os.path.join(bringup_share, 'config', 'zhao_lio.yaml'),
+        ),
+        DeclareLaunchArgument(
+            'backend_config',
+            default_value=os.path.join(zhao_share, 'config', 'backend.yaml'),
+        ),
+        DeclareLaunchArgument(
+            'backend_map_path',
+            default_value='~/zhao_lio_maps/package',
+            description='包含 keyframes.txt/clouds.bin/map.pcd 的 3D 地图包',
+        ),
+        DeclareLaunchArgument('launch_rviz', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument(
+            'enable_custom_control', default_value='true', choices=['true', 'false']),
+        OpaqueFunction(function=launch_support_nodes),
+        processing,
+        navigation,
+        global_path,
+        local_control,
+    ])

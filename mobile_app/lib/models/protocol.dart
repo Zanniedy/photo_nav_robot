@@ -1,0 +1,306 @@
+class Cmd {
+  static const int getStatus = 100;
+  static const int startMapping = 1001;
+  static const int recordPoint = 1002;
+  static const int deletePoint = 1003;
+  static const int saveMap = 1004;
+  static const int cancelMapping = 1005;
+  static const int setHome = 1006;
+  static const int teleopVel = 2001;
+  static const int listMaps = 3000;
+  static const int startNav = 3001;
+  static const int stopNav = 3002;
+  static const int getMapData = 3003;
+  static const int saveRoute = 3004;
+  static const int deleteRoute = 3005;
+  static const int deleteMap = 3006;
+  static const int gotoPoint = 4001;
+  static const int startPatrol = 4002;
+  static const int pausePatrol = 4003;
+  static const int resumePatrol = 4004;
+  static const int stopTask = 4005;
+  static const int returnHome = 4006;
+  static const int estop = 9001;
+  static const int estopRelease = 9002;
+}
+
+class SysState {
+  static const String idle = 'IDLE';
+  static const String mapping = 'MAPPING';
+  static const String savingMap = 'SAVING_MAP';
+  static const String relocalizing = 'RELOCALIZING';
+  static const String navReady = 'NAV_READY';
+  static const String patrolling = 'PATROLLING';
+  static const String patrolPaused = 'PATROL_PAUSED';
+  static const String returningHome = 'RETURNING_HOME';
+  static const String estopped = 'ESTOPPED';
+
+  static String labelOf(String state) {
+    switch (state) {
+      case idle:
+        return '空闲待命';
+      case mapping:
+        return '在线建图中';
+      case savingMap:
+        return '正在存图...';
+      case relocalizing:
+        return '3D重定位中...';
+      case navReady:
+        return '导航就绪';
+      case patrolling:
+        return '巡逻执行中';
+      case patrolPaused:
+        return '巡逻已暂停';
+      case returningHome:
+        return '正在返航';
+      case estopped:
+        return '急停锁死';
+      default:
+        return state;
+    }
+  }
+}
+
+class Pose2D {
+  final double x;
+  final double y;
+  final double yaw;
+
+  const Pose2D({required this.x, required this.y, required this.yaw});
+
+  factory Pose2D.fromJson(Map<String, dynamic> json) {
+    return Pose2D(
+      x: (json['x'] as num?)?.toDouble() ?? 0.0,
+      y: (json['y'] as num?)?.toDouble() ?? 0.0,
+      yaw: (json['yaw'] as num?)?.toDouble() ?? 0.0,
+    );
+  }
+}
+
+class WayPoint {
+  final String id;
+  final String name;
+  final double x;
+  final double y;
+  final double yaw;
+  final String note;
+  final bool isHome;
+
+  const WayPoint({
+    required this.id,
+    required this.name,
+    required this.x,
+    required this.y,
+    required this.yaw,
+    this.note = '',
+    this.isHome = false,
+  });
+
+  factory WayPoint.fromJson(Map<String, dynamic> json) {
+    return WayPoint(
+      id: (json['id'] as String?) ?? '',
+      name: (json['name'] as String?) ?? '',
+      x: (json['x'] as num?)?.toDouble() ?? 0.0,
+      y: (json['y'] as num?)?.toDouble() ?? 0.0,
+      yaw: (json['yaw'] as num?)?.toDouble() ?? 0.0,
+      note: (json['note'] as String?) ?? '',
+      isHome: (json['is_home'] as bool?) ?? false,
+    );
+  }
+}
+
+class PatrolRoute {
+  final String id;
+  final String name;
+  final List<String> pointIds;
+  final bool loop;
+
+  const PatrolRoute({
+    required this.id,
+    required this.name,
+    required this.pointIds,
+    required this.loop,
+  });
+
+  factory PatrolRoute.fromJson(Map<String, dynamic> json) {
+    final rawIds = (json['point_ids'] as List<dynamic>?) ?? const [];
+    return PatrolRoute(
+      id: (json['id'] as String?) ?? '',
+      name: (json['name'] as String?) ?? '',
+      pointIds: rawIds.map((e) => e.toString()).toList(),
+      loop: (json['loop'] as bool?) ?? true,
+    );
+  }
+}
+
+class MapSummary {
+  final String mapName;
+  final int pointCount;
+  final int routeCount;
+  final bool hasHome;
+
+  const MapSummary({
+    required this.mapName,
+    required this.pointCount,
+    required this.routeCount,
+    required this.hasHome,
+  });
+
+  factory MapSummary.fromJson(Map<String, dynamic> json) {
+    return MapSummary(
+      mapName: (json['map_name'] as String?) ?? '',
+      pointCount: (json['point_count'] as num?)?.toInt() ?? 0,
+      routeCount: (json['route_count'] as num?)?.toInt() ?? 0,
+      hasHome: (json['has_home'] as bool?) ?? false,
+    );
+  }
+}
+
+class TaskProgress {
+  final String kind;
+  final String? routeId;
+  final int currentIndex;
+  final int total;
+  final String targetPointId;
+  final String targetName;
+  final bool loop;
+  final bool suspendedByLocalization;
+
+  const TaskProgress({
+    required this.kind,
+    required this.routeId,
+    required this.currentIndex,
+    required this.total,
+    required this.targetPointId,
+    required this.targetName,
+    required this.loop,
+    required this.suspendedByLocalization,
+  });
+
+  factory TaskProgress.fromJson(Map<String, dynamic> json) {
+    return TaskProgress(
+      kind: (json['kind'] as String?) ?? '',
+      routeId: json['route_id'] as String?,
+      currentIndex: (json['current_index'] as num?)?.toInt() ?? 0,
+      total: (json['total'] as num?)?.toInt() ?? 0,
+      targetPointId: (json['target_point_id'] as String?) ?? '',
+      targetName: (json['target_name'] as String?) ?? '',
+      loop: (json['loop'] as bool?) ?? false,
+      suspendedByLocalization:
+          (json['suspended_by_localization'] as bool?) ?? false,
+    );
+  }
+}
+
+class RobotStatus {
+  final String state;
+  final String? mapName;
+  final Pose2D? pose;
+  final bool localized;
+  final int batteryPct;
+  final bool estopped;
+  final TaskProgress? task;
+
+  const RobotStatus({
+    this.state = SysState.idle,
+    this.mapName,
+    this.pose,
+    this.localized = false,
+    this.batteryPct = 100,
+    this.estopped = false,
+    this.task,
+  });
+
+  factory RobotStatus.fromJson(Map<String, dynamic> json) {
+    final poseRaw = json['pose'];
+    final taskRaw = json['task'];
+    return RobotStatus(
+      state: (json['state'] as String?) ?? SysState.idle,
+      mapName: json['map_name'] as String?,
+      pose: poseRaw is Map<String, dynamic> ? Pose2D.fromJson(poseRaw) : null,
+      localized: (json['localized'] as bool?) ?? false,
+      batteryPct: (json['battery_pct'] as num?)?.toInt() ?? 100,
+      estopped: (json['estopped'] as bool?) ?? false,
+      task: taskRaw is Map<String, dynamic>
+          ? TaskProgress.fromJson(taskRaw)
+          : null,
+    );
+  }
+}
+
+class MapFrameData {
+  final String mapName;
+  final int width;
+  final int height;
+  final double resolution;
+  final Pose2D origin;
+  final String dataB64;
+  final List<WayPoint> points;
+  final String? homePointId;
+  final List<PatrolRoute> routes;
+
+  const MapFrameData({
+    required this.mapName,
+    required this.width,
+    required this.height,
+    required this.resolution,
+    required this.origin,
+    required this.dataB64,
+    required this.points,
+    required this.homePointId,
+    required this.routes,
+  });
+
+  factory MapFrameData.fromJson(Map<String, dynamic> json) {
+    final ptsRaw = (json['points'] as List<dynamic>?) ?? const [];
+    final routesRaw = (json['routes'] as List<dynamic>?) ?? const [];
+    final origRaw =
+        (json['origin'] as Map<String, dynamic>?) ?? const <String, dynamic>{};
+    return MapFrameData(
+      mapName: (json['map_name'] as String?) ?? '',
+      width: (json['width'] as num?)?.toInt() ?? 0,
+      height: (json['height'] as num?)?.toInt() ?? 0,
+      resolution: (json['resolution'] as num?)?.toDouble() ?? 0.05,
+      origin: Pose2D.fromJson(origRaw),
+      dataB64: (json['data_b64'] as String?) ?? '',
+      points: ptsRaw
+          .whereType<Map<String, dynamic>>()
+          .map(WayPoint.fromJson)
+          .toList(),
+      homePointId: json['home_point_id'] as String?,
+      routes: routesRaw
+          .whereType<Map<String, dynamic>>()
+          .map(PatrolRoute.fromJson)
+          .toList(),
+    );
+  }
+}
+
+class CommandReply {
+  final int cmd;
+  final String? reqId;
+  final bool ok;
+  final String code;
+  final String msg;
+  final Map<String, dynamic> data;
+
+  const CommandReply({
+    required this.cmd,
+    required this.reqId,
+    required this.ok,
+    required this.code,
+    required this.msg,
+    required this.data,
+  });
+
+  factory CommandReply.fromJson(Map<String, dynamic> json) {
+    return CommandReply(
+      cmd: (json['cmd'] as num?)?.toInt() ?? 0,
+      reqId: json['req_id'] as String?,
+      ok: (json['ok'] as bool?) ?? false,
+      code: (json['code'] as String?) ?? 'INTERNAL_ERROR',
+      msg: (json['msg'] as String?) ?? '',
+      data: (json['data'] as Map<String, dynamic>?) ?? const <String, dynamic>{},
+    );
+  }
+}

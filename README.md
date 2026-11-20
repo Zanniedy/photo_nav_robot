@@ -1,6 +1,6 @@
 # Robot · MID-70 分层样板
 
-当前 `mid70` 分支以 **MID-70 + 底盘原有 IMU** 为输入，处理算法明确使用本机 **zhao_lio**：先统一主机时间基准，再做外参标定，后续接规划和 remote 调用。样机尚未上电，本轮只做源码、配置、离线编译和合成数据验证，不进行实物调试。
+当前 `mid70` 分支以 **MID-70 + 底盘原有 IMU** 为输入，处理算法使用 **Zhao-LIO**：先统一输入时基和外参，再用 3D 先验地图重定位，最后由 Nav2 使用 2D 栅格地图规划。板端真机入口已经整理为单一的 `real_navigation.launch.py`，但候选外参阶段仍只做静态重定位日志测试，不作为真实运动验收。
 
 ## 目录
 
@@ -8,15 +8,15 @@
 robot/
 ├── docs/                         架构、接口和实验说明
 ├── experiments/                  历史实验与结果，不是在线程序
-├── HANDOFF.md                    历史交接；旧路径参见迁移说明
+├── HANDOFF.md                    当前交接、启动命令、安全边界和历史记录
 └── ros_ws/
     ├── src/
     │   ├── input/                硬件接入与时间适配
     │   │   ├── drivers/          Livox 驱动源码副本、旧 C1 驱动入口
     │   │   ├── robot_bridge/     底盘串口、原有控制逻辑与 IMU
     │   │   └── robot_input/      标准输入话题、时间检查、样例数据
-    │   ├── processing/           zhao_lio（主算法）、robot_vio、person_locator
-    │   ├── planning/             robot_nav、robot_topo_planner
+    │   ├── processing/           zhao_lio（唯一定位后端）、person_locator
+    │   ├── planning/             robot_nav、robot_control、robot_topo_planner
     │   ├── remote/               robot_remote：未来任务调用边界
     │   ├── application/          Web、语音和 LED 等业务交互
     │   ├── interfaces/           robot_interfaces：共享消息和服务
@@ -26,6 +26,10 @@ robot/
     ├── build_mid70/              新构建缓存，勿复用旧 build/
     └── install_mid70/            新安装空间，勿混用旧 install/
 ```
+
+当前真实导航的完整入口、地图生成入口、板端启动顺序和安全闸门说明见
+[MID-70 导航实际流程](docs/navigation-flow.md)。板端真实导航只启动
+`robot_nav real_navigation.launch.py`，其内部包含硬件、Zhao-LIO 和 Nav2 子入口。
 
 包名不变，`ros2 run/launch <包名>` 的包发现方式不变。旧包内部暂不大拆：例如 `robot_nav` 仍包含旧 2D LIO 和定位实现，不表示已经迁移为新的三维处理后端。
 
@@ -48,10 +52,10 @@ ROS_DOMAIN_ID=176 ros2 launch robot_bringup example.launch.py
 ## 已实现与未实现
 
 - 已实现：分层目录、官方旧代 Livox ROS2 驱动快照、串口接收入口时间戳、输入检查与规范化、诊断、样板启动。
-- 已接入：本机 zhao_lio 三个源码包及输入契约配置；处理入口默认关闭，未标定外参会阻止启动，不接管导航 TF。
+- 已接入：本机 Zhao-LIO 三个源码包、3D 先验地图重定位、PGM/Nav2 全局规划、`robot_control` 局部栅格/A*/三阶平滑/开环速度控制和 `real_navigation.launch.py` 总入口；处理入口仍在未标定时拒绝启动。
 - 已实现：`/remote/submit_task` 接口形状；当前始终拒绝任务，明确返回 `not_configured`，不会假装已执行。
-- 未实现：硬件精确同步、实际时延/外参标定、新 LIO 接管、Nav2 接线、云端连接与鉴权。
-- 原 Web/导航功能保留为旧链路，不随本样板启动；不能把旧 Web 自动启动配置当作 MID-70 启动入口。
+- 未完成：硬件精确同步、实车时延/外参独立标定、真实运动验收、云端连接与鉴权。
+- Web、旧任务和历史 2D 定位入口仍保留，但不作为当前 MID-70 真机导航入口；真机统一使用 `robot_nav real_navigation.launch.py`。
 
 详细说明：
 

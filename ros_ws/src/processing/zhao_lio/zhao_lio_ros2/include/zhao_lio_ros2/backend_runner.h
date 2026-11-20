@@ -7,9 +7,11 @@
 #include <iomanip>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -43,6 +45,32 @@ class BackendRunner {
     pub_path_ = node_.create_publisher<nav_msgs::msg::Path>("/zhao_lio/backend/path", 10);
     pub_state_ = node_.create_publisher<std_msgs::msg::String>("/zhao_lio/backend/state",
                                                                rclcpp::QoS(1).transient_local());
+    sub_initial_pose_ = node_.create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+        "/initialpose", rclcpp::QoS(1),
+        [this](const geometry_msgs::msg::PoseWithCovarianceStamped& msg) {
+          if (!msg.header.frame_id.empty() && msg.header.frame_id != cfg_.map_frame) {
+            RCLCPP_WARN(node_.get_logger(), "ignoring /initialpose in frame '%s' (expected '%s')",
+                        msg.header.frame_id.c_str(), cfg_.map_frame.c_str());
+            return;
+          }
+          const auto& q = msg.pose.pose.orientation;
+          const Eigen::Quaterniond orientation(q.w, q.x, q.y, q.z);
+          if (orientation.norm() < 1e-6) {
+            RCLCPP_WARN(node_.get_logger(), "ignoring /initialpose with invalid orientation");
+            return;
+          }
+          zhao_lio_backend::Pose pose = zhao_lio_backend::Pose::Identity();
+          pose.linear() = orientation.normalized().toRotationMatrix();
+          pose.translation() << msg.pose.pose.position.x, msg.pose.pose.position.y,
+              msg.pose.pose.position.z;
+          {
+            std::lock_guard<std::mutex> lk(initial_pose_mutex_);
+            pending_initial_pose_ = pose;
+          }
+          RCLCPP_INFO(node_.get_logger(),
+                      "received trusted initial pose (%.3f, %.3f, %.3f); waiting for next LIO frame",
+                      pose.translation().x(), pose.translation().y(), pose.translation().z());
+        });
     srv_save_ = node_.create_service<std_srvs::srv::Trigger>("/zhao_lio/backend/save_map",
         [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
@@ -117,6 +145,13 @@ class BackendRunner {
       zhao_lio_backend::BackendOutput out;
       {
         std::lock_guard<std::mutex> lk(backend_mutex_);
+        std::optional<zhao_lio_backend::Pose> initial_pose;
+        {
+          std::lock_guard<std::mutex> pose_lk(initial_pose_mutex_);
+          initial_pose = pending_initial_pose_;
+          pending_initial_pose_.reset();
+        }
+        if (initial_pose) backend_.set_initial_pose(*initial_pose * it.T.inverse());
         out = backend_.push(it.time, it.T, it.points, it.session, it.up);
       }
       publish(it.time, out);
@@ -131,13 +166,11 @@ class BackendRunner {
 
   void publish(double t, const zhao_lio_backend::BackendOutput& out) {
     const rclcpp::Time stamp(static_cast<int64_t>(t * 1e9));
-    if (!state_published_ || out.state != last_state_) {
-      std_msgs::msg::String s;
-      s.data = std::string(zhao_lio_backend::to_string(out.state)) + (out.trusted ? " trusted" : " untrusted");
-      pub_state_->publish(s);
-      last_state_ = out.state;
-      state_published_ = true;
-    }
+    std_msgs::msg::String s;
+    s.data = std::string(zhao_lio_backend::to_string(out.state)) + (out.trusted ? " trusted" : " untrusted");
+    pub_state_->publish(s);
+    last_state_ = out.state;
+    state_published_ = true;
     if (!out.trusted) return;  // pose output is frozen at the last trusted value
 
     geometry_msgs::msg::TransformStamped tf;
@@ -184,7 +217,10 @@ class BackendRunner {
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pub_pose_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_path_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_state_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr sub_initial_pose_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr srv_save_;
+  std::mutex initial_pose_mutex_;
+  std::optional<zhao_lio_backend::Pose> pending_initial_pose_;
 };
 
 }  // namespace zhao_lio_ros2

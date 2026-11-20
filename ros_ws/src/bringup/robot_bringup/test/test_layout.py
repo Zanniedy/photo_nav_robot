@@ -11,7 +11,7 @@ SOURCE = PACKAGE.parents[1]
 def test_layers_have_expected_packages():
     packages = {
         'input': ['robot_input', 'robot_bridge'],
-        'processing': ['robot_vio', 'person_locator'],
+        'processing': ['person_locator'],
         'planning': ['robot_nav', 'robot_topo_planner'],
         'interfaces': ['robot_interfaces'],
         'remote': ['robot_remote'],
