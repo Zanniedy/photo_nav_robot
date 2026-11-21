@@ -95,6 +95,7 @@ class MockAdapter:
         self._reloc_delay = float(relocalize_delay_s)
         self._goal: tuple[int, float, float, float, Callable[[bool, str], None]] | None = None
         self._goal_seq = 0
+        self._pending_initial_pose: tuple[float, float, float] | None = None
 
         self._stop_ev = threading.Event()
         self._thread = threading.Thread(target=self._sim_loop, daemon=True)
@@ -251,3 +252,36 @@ class MockAdapter:
         with self._lock:
             self._goal_seq += 1
             self._goal = None
+
+    def arm_initial_pose(self, x: float, y: float, yaw: float, z: float = 0.0) -> None:
+        with self._lock:
+            self._pending_initial_pose = (float(x), float(y), float(yaw))
+
+    def clear_initial_pose(self) -> None:
+        with self._lock:
+            self._pending_initial_pose = None
+
+    def publish_initial_pose(self, x: float, y: float, yaw: float, z: float = 0.0) -> bool:
+        with self._lock:
+            self._x = float(x)
+            self._y = float(y)
+            self._yaw = float(yaw)
+            self._pending_initial_pose = None
+            return True
+
+    def poll_initial_pose_seed(self) -> bool:
+        with self._lock:
+            if self._pending_initial_pose is None:
+                return False
+            self._x, self._y, self._yaw = self._pending_initial_pose
+            self._pending_initial_pose = None
+            return True
+
+    def get_person_state(self) -> tuple[float, dict[str, Any]] | None:
+        return None
+
+    def publish_led_text(self, _text: str) -> None:
+        return None
+
+    def publish_led_eyes(self) -> None:
+        return None

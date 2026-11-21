@@ -60,9 +60,26 @@ struct BackendParams {
   Pose initial_pose = Pose::Identity();  // T_map_odom at start
   int degraded_to_suspect = 3;      // consecutive conflicting observations
   int suspect_to_lost = 5;          // failed relocalizations
-  double reloc_min_inlier_ratio = 0.35;
+  double reloc_min_inlier_ratio = 0.34;
+  double reloc_min_map_overlap = 0.65;       // tolerates ~35% layout change while rejecting wrong rooms
+  double manual_min_map_overlap = 0.52;      // Home/manual seed tolerates up to ~48% layout change
+  double reloc_min_wall_inlier_ratio = 0.12; // vertical/structural plane inliers (|n.z| < 0.65)
+  int reloc_min_wall_inliers = 75;
+  double reloc_max_rmse = 0.075;             // m, fine-ICP residual bound for reloc
+  double reloc_sc_max_dist = 0.42;           // ScanContext cosine distance ceiling
+  double reloc_ambiguity_margin = 0.05;      // score margin over distinct runner-up pose
+  int reloc_confirm_keyframes = 2;           // consecutive agreeing keyframes for auto global reloc
   int reloc_sc_candidates = 5;
   double reloc_yaw_step_deg = 30.0; // local yaw sweep around the prediction
+
+  // Local incremental PCD & PGM update (only after initial reloc passes & while localization is good).
+  bool local_map_update_enabled = true;
+  double local_update_radius = 4.5;          // m, high-confidence local range for adding/clearing
+  double map_update_min_inlier_ratio = 0.36;
+  double map_update_max_rmse = 0.065;        // m
+  double map_update_save_interval = 12.0;    // s, minimum interval between atomic disk writes
+  double pgm_slice_z_min = 0.18;             // m relative to local robot Z (avoids floor)
+  double pgm_slice_z_max = 1.40;             // m relative to local robot Z
 };
 
 struct BackendOutput {
@@ -89,6 +106,7 @@ class Backend {
   // Map package written by save_map, or a plain PCD (no relocalization database).
   bool load_map(const std::string& path, std::string* error);
   bool save_map(const std::string& dir, std::string* error) const;
+  void flush_local_map_updates(bool force = true);
 
   // Seed the current odometry frame with a trusted map-frame pose and retry localization.
   void set_initial_pose(const Pose& T_map_odom);
@@ -115,6 +133,7 @@ class Backend {
 
  private:
   struct Keyframe;
+  struct LocalMapUpdater;
   struct Frame { double time; int kf; Pose T_kf_body; };
 
   bool is_keyframe(double time, const Pose& T_odom_body, int session) const;
@@ -127,6 +146,7 @@ class Backend {
   bool relocalize(Keyframe& kf, bool use_prediction);
   void anchor_at(Keyframe& kf, const Pose& T_map_body, const SqrtInfo& L);
   void optimize_and_update();
+  void update_local_map(Keyframe& kf);
   void set_state(State s, const std::string& why);
   void log(const std::string& msg) const;
   std::vector<Eigen::Vector3f> registration_source(const Keyframe& kf) const;
@@ -151,7 +171,11 @@ class Backend {
   Pose last_T_map_body_ = Pose::Identity();
   bool ever_trusted_ = false;
   bool waiting_reset_ = false;
-  bool first_kf_pending_ = false;  // a new session's first keyframe waits for kf_accum_frames scans  // front-end reset requested; frames of the old session are ignored
+  bool first_kf_pending_ = false;  // a new session's first keyframe waits for kf_accum_frames scans
+  bool manual_pose_pending_ = false;  // trusted /initialpose awaiting local registration check
+  int auto_reloc_streak_ = 0;         // consecutive agreeing keyframes for auto global reloc
+  Pose pending_auto_T_map_odom_ = Pose::Identity();
+  std::unique_ptr<LocalMapUpdater> map_updater_;
   BackendStats stats_;
   std::function<void()> reset_cb_;
   std::function<void(const std::string&)> log_cb_;

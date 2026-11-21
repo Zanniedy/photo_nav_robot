@@ -72,22 +72,23 @@ public:
         //   默认表：转向是阶跃实测点；前进是旧线性模型 v=0.8(u-0.1) 取的点，待稳态实测替换
         vx_min_cmd_  = this->declare_parameter<double>("cmd_vx_min",      0.02);  // m/s
         wz_min_cmd_  = this->declare_parameter<double>("cmd_wz_min",      0.12);  // rad/s，原地转时低于此当 0（MPPI 小幅噪声）
-        wz_min_moving_ = this->declare_parameter<double>("cmd_wz_min_moving", 0.01);  // rad/s，行进中的转向归零门限
+        wz_min_moving_ = this->declare_parameter<double>("cmd_wz_min_moving", 0.09);  // rad/s，低于 5°/s 的微小纠偏不触发硬件转向门槛，保持直行平稳
         moving_v_full_ = this->declare_parameter<double>("cmd_moving_v_full", 0.10);  // m/s，前进速度到此值完全按"行进中"映射转向
+        wz_u_moving_floor_ = this->declare_parameter<double>("cmd_wz_u_moving_floor", 0.185);  // 2026-11-21 实车闭环标定：vx≠0 时紧贴 0.193 门槛交由陀螺 PI 线性化
         u_max_       = this->declare_parameter<double>("cmd_u_max",       0.60);  // 限幅：~0.4m/s / ~2rad/s
         set_table(vx_table_, "vx",
             this->declare_parameter<std::vector<double>>("cmd_vx_table_u", {0.28, 0.60, 1.00}),
             this->declare_parameter<std::vector<double>>("cmd_vx_table_v", {0.144, 0.40, 0.72}), true);
         set_table(wz_table_, "wz",
-            this->declare_parameter<std::vector<double>>("cmd_wz_table_u", {0.17, 0.20, 0.30, 0.50}),
-            this->declare_parameter<std::vector<double>>("cmd_wz_table_v", {0.45, 0.558, 0.855, 1.676}), true);
+            this->declare_parameter<std::vector<double>>("cmd_wz_table_u", {0.17, 0.20, 0.265, 0.50}),
+            this->declare_parameter<std::vector<double>>("cmd_wz_table_v", {0.39, 0.50, 0.74, 1.68}), true);
         // 角速度闭环：陀螺 yaw_speed 反馈 PI，叠加在前馈上。陀螺超时（MCU 不报）自动退回纯前馈
-        //   默认增益按 增益≈3.7rad/s/u、纯滞后≈0.15s 估算：穿越频率约 2rad/s，相角裕度约 60°
         wz_closed_loop_ = this->declare_parameter<bool>  ("cmd_wz_closed_loop", true);
-        wz_pi_.kp       = this->declare_parameter<double>("cmd_wz_kp",          0.05);  // u per rad/s
-        wz_pi_.ki       = this->declare_parameter<double>("cmd_wz_ki",          0.5);   // u per rad
-        wz_pi_.i_max    = this->declare_parameter<double>("cmd_wz_i_max",       0.15);  // u
-        wz_u_floor_     = this->declare_parameter<double>("cmd_wz_u_floor",     0.12);  // 原地转时闭环允许压到的最小 |u|（行进中按 moving 线性降到 0）
+        wz_pi_.kp       = this->declare_parameter<double>("cmd_wz_kp",          0.025); // u per rad/s（柔和增益减少过门槛敲击）
+        wz_pi_.ki       = this->declare_parameter<double>("cmd_wz_ki",          0.25);  // u per rad
+        wz_pi_.i_max    = this->declare_parameter<double>("cmd_wz_i_max",       0.12);  // u
+        wz_u_floor_     = this->declare_parameter<double>("cmd_wz_u_floor",     0.12);  // 原地转时闭环允许压到的最小 |u|
+        wz_moving_pi_floor_ = this->declare_parameter<double>("cmd_wz_moving_pi_floor", 0.150); // 实车标定：行进中 PI 下限 0.150，保证 0.15~0.60 rad/s 全区间线性跟踪
         gyro_alpha_     = this->declare_parameter<double>("cmd_gyro_lpf_alpha", 0.5);   // 100Hz 下 EMA，只滤量化噪声，不要加滞后
         gyro_timeout_   = this->declare_parameter<double>("cmd_gyro_timeout",   0.2);   // s
         // 线速度：没有轮速，EKF 速度 10Hz、滞后约 0.3s，不做快环，只慢慢修正前馈增益 k（u = table(k·|v|)）
@@ -108,13 +109,12 @@ public:
         // 平滑：nav2 控制器 10Hz 输出是阶梯状的，这里以 tx_rate 做加速度 + 加加速度限制（S 曲线）后再换算摇杆量
         // （先限幅再过死区映射：起步直接跳过死区，不会因为慢慢爬坡而起步更迟）
         tx_rate_     = this->declare_parameter<double>("cmd_tx_rate",     50.0);  // Hz
-        vx_acc_      = this->declare_parameter<double>("cmd_vx_acc",      0.4);   // m/s²
-        vx_dec_      = this->declare_parameter<double>("cmd_vx_dec",      0.6);   // m/s²，减速给大些
-        wz_acc_      = this->declare_parameter<double>("cmd_wz_acc",      1.2);   // rad/s²
-        wz_dec_      = this->declare_parameter<double>("cmd_wz_dec",      1.8);   // rad/s²
-        // 加加速度限制：加速度从 0 到满需要 acc/jerk 秒（0.4/1.5≈0.27s），起停不顿
-        vx_jerk_     = this->declare_parameter<double>("cmd_vx_jerk",     1.5);   // m/s³
-        wz_jerk_     = this->declare_parameter<double>("cmd_wz_jerk",     5.0);   // rad/s³
+        vx_acc_      = this->declare_parameter<double>("cmd_vx_acc",      1.80);  // m/s²（实车标定：放宽底层保护，避免与 MINCO/MPC 双重滤波把 tau_v 拖到 0.64s）
+        vx_dec_      = this->declare_parameter<double>("cmd_vx_dec",      2.20);  // m/s²
+        wz_acc_      = this->declare_parameter<double>("cmd_wz_acc",      4.00);  // rad/s²
+        wz_dec_      = this->declare_parameter<double>("cmd_wz_dec",      5.00);  // rad/s²
+        vx_jerk_     = this->declare_parameter<double>("cmd_vx_jerk",     12.0);  // m/s³
+        wz_jerk_     = this->declare_parameter<double>("cmd_wz_jerk",     25.0);  // rad/s³
         // ROS angular.z>0 = 左转(逆时针)。实测 MCU Wz>0 → 顺时针（MCU yaw 增大、scan 匹配 -13°），取 -1
         cmd_wz_sign_ = static_cast<float>(this->declare_parameter<double>("cmd_wz_sign", -1.0));
         // 静止判定 / 漂移估计
@@ -267,8 +267,9 @@ private:
             // 角速度：前馈为 0（指令低于门限）时停转并清积分；换向清积分。
             // moving：前进越快越按"行进中"映射，没有起步死区补偿，保证边走边转是连续的
             const double moving = std::clamp(std::abs(cur_vx_) / moving_v_full_, 0.0, 1.0);
-            double u_wz = feedforward_wz(cur_wz_, wz_table_, wz_min_cmd_, wz_min_moving_, u_max_, moving);
-            wz_pi_.u_floor = (1.0 - moving) * wz_u_floor_;
+            double u_wz = feedforward_wz(
+                cur_wz_, wz_table_, wz_min_cmd_, wz_min_moving_, u_max_, moving, wz_u_moving_floor_);
+            wz_pi_.u_floor = (1.0 - moving) * wz_u_floor_ + moving * wz_moving_pi_floor_;
             const int sgn = u_wz > 0.0 ? 1 : (u_wz < 0.0 ? -1 : 0);
             if (sgn != wz_sgn_) { wz_pi_.reset(); wz_sgn_ = sgn; }
             if (sgn != 0 && wz_closed_loop_ && gyro_ok) {
@@ -362,6 +363,8 @@ private:
             else if (n == "cmd_wz_ki")            wz_pi_.ki = p.as_double();
             else if (n == "cmd_wz_i_max")         wz_pi_.i_max = p.as_double();
             else if (n == "cmd_wz_u_floor")       wz_u_floor_ = p.as_double();
+            else if (n == "cmd_wz_moving_pi_floor") wz_moving_pi_floor_ = p.as_double();
+            else if (n == "cmd_wz_u_moving_floor") wz_u_moving_floor_ = p.as_double();
             else if (n == "cmd_wz_min_moving")    wz_min_moving_ = p.as_double();
             else if (n == "cmd_moving_v_full")    moving_v_full_ = std::max(1e-3, p.as_double());
             else if (n == "cmd_vx_adapt")         vx_adapt_ = p.as_bool();
@@ -612,7 +615,7 @@ private:
     double                  tx_rate_, vx_acc_, vx_dec_, wz_acc_, wz_dec_, vx_jerk_, wz_jerk_;
     SmoothAxis              vx_s_, wz_s_;                            // 受 tx_mutex_ 保护
     double                  vx_min_cmd_, wz_min_cmd_, u_max_;      // 以下控制参数/状态受 tx_mutex_ 保护
-    double                  wz_min_moving_, moving_v_full_, wz_u_floor_;
+    double                  wz_min_moving_, moving_v_full_, wz_u_floor_, wz_moving_pi_floor_, wz_u_moving_floor_;
     SpeedTable              vx_table_, wz_table_;
     bool                    wz_closed_loop_{true};
     RatePi                  wz_pi_;

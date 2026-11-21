@@ -52,7 +52,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
-from sensor_msgs.msg import CameraInfo, CompressedImage, LaserScan
+from sensor_msgs.msg import CameraInfo, CompressedImage, LaserScan, PointCloud2
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
@@ -61,6 +61,8 @@ from visualization_msgs.msg import Marker, MarkerArray
 from robot_interfaces.action import ApproachPerson
 
 from . import extcal
+from .dynamic_cloud import (StaticVoxelMap, cluster_dynamic_xy, extract_dynamic_points,
+                            match_person_in_frustum, unpack_pointcloud2_xyz)
 from .geometry import (approach_goal, cluster_scan, cluster_stats, measure_in_window, pixel_rays,
                        quat_to_rot, ray_bearings, scan_points, wrap)
 from .tracker import Tracker
@@ -103,6 +105,22 @@ class PersonTracker(Node):
         self.tracker = Tracker(lost_timeout=p('lost_timeout', 2.0).value,
                                cam_confirm_timeout=p('cam_confirm_timeout', 3.0).value)
 
+        # 3D 动态点云匹配（扣除静态 map.pcd 体素后在相机视椎体内聚类匹配行人，无 3D 点云时自动回退 2D /scan）
+        self.use_dynamic_cloud = bool(p('use_dynamic_cloud', True).value)
+        self.cloud_topic = str(p('cloud_topic', '/processing/cloud_world').value)
+        self.static_map_pcd = os.path.expanduser(str(p('static_map_pcd', '').value or ''))
+        self.dyn_voxel_size = float(p('dynamic_voxel_size', 0.25).value)
+        self.dyn_min_z_rel = float(p('dynamic_min_z_rel', 0.25).value)
+        self.dyn_max_z_rel = float(p('dynamic_max_z_rel', 1.85).value)
+        self.dyn_max_age = float(p('dynamic_cloud_max_age', 0.8).value)
+        self.static_voxels = StaticVoxelMap(voxel_size=self.dyn_voxel_size, dilate_xy=1)
+        if self.use_dynamic_cloud and self.static_map_pcd and os.path.isfile(self.static_map_pcd):
+            nvox = self.static_voxels.build(
+                __import__('person_locator.dynamic_cloud', fromlist=['load_pcd_xyz']).load_pcd_xyz(self.static_map_pcd)
+            )
+            self.get_logger().info(f'[动态点云] 已加载静态先验地图 {self.static_map_pcd} -> {nvox} 个膨胀体素')
+        self.dyn_cloud = None       # (t, pts_map_xyz)
+
         self.lock = threading.Lock()
         self.cb = ReentrantCallbackGroup()
         self.tf = Buffer()
@@ -121,12 +139,14 @@ class PersonTracker(Node):
         self.nav_goal = None        # 当前导航目标 (x,y,yaw)，显示用
         self.approach = {'state': 'idle', 'target_id': -1, 'distance': -1.0, 'message': ''}
         self.det_boxes = {'t': 0.0, 'boxes': []}
-        self.det_stat = {'n': 0, 'ms': 0.0, 'hz': 0.0, 'with_range': 0, 'faces': 0, 'face_ms': 0.0}
+        self.det_stat = {'n': 0, 'ms': 0.0, 'hz': 0.0, 'with_range': 0, 'faces': 0, 'face_ms': 0.0, 'dyn_pts': 0}
 
         self.create_subscription(CameraInfo, '/camera/camera_info', self.on_info, SENSOR_QOS, callback_group=self.cb)
         self.create_subscription(CompressedImage, '/camera/image_raw/compressed', self.on_image, SENSOR_QOS,
                                  callback_group=self.cb)
         self.create_subscription(LaserScan, '/scan', self.on_scan, SENSOR_QOS, callback_group=self.cb)
+        if self.use_dynamic_cloud and self.cloud_topic:
+            self.create_subscription(PointCloud2, self.cloud_topic, self.on_cloud, SENSOR_QOS, callback_group=self.cb)
         self.pub_markers = self.create_publisher(MarkerArray, '/person/markers', 10)
         self.pub_target = self.create_publisher(PoseStamped, '/person/target', 10)
         self.pub_state = self.create_publisher(String, '/person/state', 10)
@@ -199,7 +219,50 @@ class PersonTracker(Node):
         now = stamp_sec(msg.header.stamp)
         with self.lock:
             self.scan = (now, pts_tr, labels)
-            self.tracker.update_lidar(now, cents[ok])
+            # 若已有新鲜 3D 动态点云流，由 on_cloud 驱动纯动态簇更新，避免静态墙面干扰轨迹
+            dyn_fresh = (self.dyn_cloud is not None and abs(now - self.dyn_cloud[0]) <= self.dyn_max_age)
+            if not dyn_fresh:
+                self.tracker.update_lidar(now, cents[ok])
+                self.tracker.prune(now, self.in_camera_view)
+
+    def on_cloud(self, msg):
+        if not self.use_dynamic_cloud:
+            return
+        offsets = {f.name: f.offset for f in msg.fields}
+        if not {'x', 'y', 'z'}.issubset(offsets):
+            return
+        n_pts = int(msg.width) * int(msg.height)
+        pts = unpack_pointcloud2_xyz(msg.data, int(msg.point_step),
+                                     int(offsets['x']), int(offsets['y']), int(offsets['z']), n_pts)
+        if len(pts) == 0:
+            return
+        src_frame = msg.header.frame_id or self.track_frame
+        if src_frame != self.track_frame:
+            T = self.lookup(src_frame, msg.header.stamp)
+            if T is None:
+                return
+            R, t_vec = T
+            pts_map = pts.astype(np.float64) @ R.T + t_vec
+        else:
+            pts_map = pts.astype(np.float64)
+
+        T_rob = self.lookup(self.base_frame)
+        if T_rob is None:
+            return
+        dyn = extract_dynamic_points(
+            pts_map,
+            T_rob[1],
+            self.static_voxels if not self.static_voxels.empty else None,
+            min_z_rel=self.dyn_min_z_rel,
+            max_z_rel=self.dyn_max_z_rel,
+        )
+        now = stamp_sec(msg.header.stamp)
+        cents, _ = cluster_dynamic_xy(dyn, min_width=self.min_width, max_width=max(self.max_width, 1.15))
+        with self.lock:
+            self.dyn_cloud = (now, dyn)
+            self.det_stat['dyn_pts'] = int(len(dyn))
+            if len(cents):
+                self.tracker.update_lidar(now, cents[:, :2])
             self.tracker.prune(now, self.in_camera_view)
 
     def in_camera_view(self, xy):
@@ -280,13 +343,30 @@ class PersonTracker(Node):
         with self.lock:
             self.cam_view = (origin, axis, half_fov)
             scan = self.scan
-        if scan is not None and len(dets):
-            _, pts, labels = scan
+            dyn_cloud = self.dyn_cloud
+        use_dyn = (
+            self.use_dynamic_cloud
+            and dyn_cloud is not None
+            and abs(now - dyn_cloud[0]) <= self.dyn_max_age
+            and len(dyn_cloud[1]) > 0
+        )
+        if len(dets) and (use_dyn or scan is not None):
             for (x1, y1, x2, y2, _s), f in zip(dets, faces):
                 uc, v, hw = (x1 + x2) / 2, (y1 + y2) / 2, (x2 - x1) / 2 * self.window_shrink
                 b = ray_bearings(pixel_rays([[uc, v], [uc - hw, v], [uc + hw, v]], K, D), R)
-                m = measure_in_window(pts, labels, origin, b[0], abs(wrap(b[1] - b[2])) / 2,
-                                      self.body_radius, min_width=self.min_width, max_width=self.max_width)
+                half_ang = abs(wrap(b[1] - b[2])) / 2
+                m = None
+                if use_dyn:
+                    m = match_person_in_frustum(
+                        dyn_cloud[1], t, b[0], half_ang,
+                        body_radius=self.body_radius,
+                        min_width=self.min_width,
+                        max_width=max(self.max_width, 1.15),
+                    )
+                if m is None and scan is not None:
+                    _, pts, labels = scan
+                    m = measure_in_window(pts, labels, origin, b[0], half_ang,
+                                          self.body_radius, min_width=self.min_width, max_width=self.max_width)
                 if m is not None:
                     zs.append(m[0])
                     zf.append(f is not None)

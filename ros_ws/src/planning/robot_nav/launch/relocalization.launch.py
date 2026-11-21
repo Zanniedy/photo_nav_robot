@@ -1,8 +1,9 @@
-"""独立的实时 LIO 重定位和安全导航入口。
+"""统一第 2 层实时 LIO 重定位与自研 C++17 A* + MINCO s=2 + LTV-MPC 导航会话入口。
 
-先启动 robot_bringup/mid70_hardware.launch.py，再启动本文件。
-后端默认从 INITIALIZING/LOST 开始自动匹配先验 3D 地图；RViz 的
-2D Pose Estimate 会发布 /initialpose，作为可信初始位姿辅助下一帧匹配。
+常驻硬件底座（第 1 层）已提供雷达、底盘串口、单根静态 TF 与 /scan 投影，
+因此本文件默认 include_base_support:=false，不重复拉起支撑节点；
+笔记本+板载 CLI 测试与手机网关 nav_session 均共用本文件。
+已彻底移除 Nav2 (map_server / planner_server / lifecycle_manager) 与旧几何控制器。
 """
 
 import os
@@ -18,6 +19,15 @@ from launch_ros.actions import Node
 
 
 def launch_support_nodes(context):
+    include_support = (
+        LaunchConfiguration('include_base_support', default='false')
+        .perform(context)
+        .lower()
+        == 'true'
+    )
+    if not include_support:
+        return []
+
     calibration_file = os.path.expanduser(
         LaunchConfiguration('calibration_file').perform(context))
     with open(calibration_file, encoding='utf-8') as stream:
@@ -29,17 +39,17 @@ def launch_support_nodes(context):
         Node(
             package='tf2_ros',
             executable='static_transform_publisher',
-            name='base_link_to_base_footprint',
-            arguments=['0', '0', '-0.9', '0', '0', '0', '1',
-                       'base_link', 'base_footprint'],
+            name='imu_link_to_base_link',
+            arguments=['0', '0', '0', '0', '0', '0', '1',
+                       'imu_link', 'base_link'],
             output='screen',
         ),
         Node(
             package='tf2_ros',
             executable='static_transform_publisher',
-            name='imu_link_to_base_link',
-            arguments=['0', '0', '0', '0', '0', '0', '1',
-                       'imu_link', 'base_link'],
+            name='base_link_to_base_footprint',
+            arguments=['0', '0', '-0.9', '0', '0', '0', '1',
+                       'base_link', 'base_footprint'],
             output='screen',
         ),
         Node(
@@ -59,10 +69,14 @@ def launch_support_nodes(context):
             parameters=[{
                 'input_topic': '/input/lidar',
                 'output_topic': '/scan',
-                'min_range': 0.25,
-                'max_range': 12.0,
-                'min_height': -1.5,
-                'max_height': 1.5,
+                'output_frame': 'base_link',
+                'extrinsic_translation': [float(v) for v in translation],
+                'extrinsic_quaternion_xyzw': [float(v) for v in quaternion],
+                'angle_increment': 0.008726646259971648,
+                'min_range': 0.30,
+                'max_range': 10.0,
+                'min_height': 0.18,
+                'max_height': 1.40,
             }],
         ),
     ]
@@ -72,9 +86,10 @@ def generate_launch_description():
     nav_share = get_package_share_directory('robot_nav')
     bringup_share = get_package_share_directory('robot_bringup')
     zhao_share = get_package_share_directory('zhao_lio_ros2')
-    control_share = get_package_share_directory('robot_control')
+    planner_mpc_share = get_package_share_directory('robot_planner_mpc')
     processing_launch = os.path.join(bringup_share, 'launch', 'processing.launch.py')
-    nav2_launch = os.path.join(nav_share, 'launch', 'nav2.launch.py')
+    planner_mpc_config = os.path.join(planner_mpc_share, 'config', 'planner_mpc.yaml')
+    rviz_config = os.path.join(nav_share, 'config', 'nav2_live_map.rviz')
 
     map_path = LaunchConfiguration('map')
     calibration_file = LaunchConfiguration('calibration_file')
@@ -96,52 +111,49 @@ def generate_launch_description():
             'publish_tf': 'true',
         }.items(),
     )
-    navigation = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(nav2_launch),
-        launch_arguments={
-            'use_sim_time': 'false',
-            'map': map_path,
-            'safety_gate': 'true',
-            'localization_state_topic': '/zhao_lio/backend/state',
-            'launch_rviz': launch_rviz,
-        }.items(),
-    )
-    global_path = Node(
-        package='robot_nav', executable='compute_path_to_goal.py',
-        name='global_path_bridge', output='screen',
+    localization_gate = Node(
+        package='robot_nav',
+        executable='localization_gate_node.py',
+        name='localization_gate',
+        output='screen',
         parameters=[{
-            'global_frame': 'map',
-            'robot_base_frame': 'base_footprint',
-            'goal_topic': '/goal_pose',
-            'path_topic': '/planning/global_path',
-            'action_name': 'compute_path_to_pose',
+            'state_topic': '/zhao_lio/backend/state',
+            'input_cmd_vel_topic': '/localization_gate/input_cmd_vel',
+            'output_cmd_vel_topic': '/cmd_vel',
+            'lifecycle_service': '',
+            'state_transient_local': True,
+            'cmd_timeout': 0.6,
+            'publish_rate': 20.0,
+        }],
+    )
+    planner_mpc = Node(
+        package='robot_planner_mpc',
+        executable='planner_mpc_node',
+        name='planner_mpc_node',
+        output='screen',
+        parameters=[planner_mpc_config, {
+            'map_yaml_path': map_path,
         }],
         condition=IfCondition(enable_custom_control),
     )
-    local_control = Node(
-        package='robot_control', executable='local_path_controller.py',
-        name='local_path_controller', output='screen',
-        parameters=[os.path.join(control_share, 'config', 'control.yaml'), {
-            'global_frame': 'map',
-            'base_frame': 'base_footprint',
-            'global_path_topic': '/planning/global_path',
-            'local_path_topic': '/planning/local_path',
-            'cmd_topic': '/localization_gate/input_cmd_vel',
-            'scan_topic': '/scan',
-            'odom_topic': '/processing/odometry',
-        }],
-        condition=IfCondition(enable_custom_control),
+    rviz = Node(
+        package='rviz2',
+        executable='rviz2',
+        name='rviz2',
+        arguments=['-d', rviz_config],
+        output='screen',
+        condition=IfCondition(launch_rviz),
     )
 
     return LaunchDescription([
         DeclareLaunchArgument(
             'map',
             default_value=os.path.join(nav_share, 'maps', 'map_20261012_112835.yaml'),
-            description='Nav2 规划用二维地图，不参与 3D 重定位',
+            description='A* 静态软先验二维地图（不作为硬阻挡，实时障碍由 /scan ESDF 决定）',
         ),
         DeclareLaunchArgument(
             'calibration_file',
-            default_value=os.path.join(bringup_share, 'config', 'extrinsics.example.yaml'),
+            default_value='~/max_robot/config/extrinsics_valid.yaml',
         ),
         DeclareLaunchArgument(
             'processing_config',
@@ -159,9 +171,13 @@ def generate_launch_description():
         DeclareLaunchArgument('launch_rviz', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument(
             'enable_custom_control', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument(
+            'include_base_support', default_value='false', choices=['true', 'false'],
+            description='当未启动第 1 层底座需要单独附带静态 TF 与 /scan 时设为 true',
+        ),
         OpaqueFunction(function=launch_support_nodes),
         processing,
-        navigation,
-        global_path,
-        local_control,
+        localization_gate,
+        planner_mpc,
+        rviz,
     ])

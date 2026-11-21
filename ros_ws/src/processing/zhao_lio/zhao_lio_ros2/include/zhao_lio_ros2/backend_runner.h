@@ -33,7 +33,7 @@ class BackendRunner {
  public:
   BackendRunner(rclcpp::Node& node, const BackendNodeConfig& cfg, const std::string& odom_frame)
       : node_(node), cfg_(cfg), odom_frame_(odom_frame), backend_(cfg.params) {
-    backend_.set_log_callback([this](const std::string& m) { RCLCPP_INFO(node_.get_logger(), "[backend] %s", m.c_str()); });
+    backend_.set_log_callback([this](const std::string& m) { RCLCPP_INFO(node_.get_logger(), "[三维定位] %s", m.c_str()); });
     backend_.set_reset_callback([this] { reset_.store(true); });
     if (!cfg_.map_path.empty()) {
       std::string err;
@@ -49,14 +49,14 @@ class BackendRunner {
         "/initialpose", rclcpp::QoS(1),
         [this](const geometry_msgs::msg::PoseWithCovarianceStamped& msg) {
           if (!msg.header.frame_id.empty() && msg.header.frame_id != cfg_.map_frame) {
-            RCLCPP_WARN(node_.get_logger(), "ignoring /initialpose in frame '%s' (expected '%s')",
+            RCLCPP_WARN(node_.get_logger(), "[三维定位] 忽略 /initialpose：坐标系为 '%s'，期望 '%s'",
                         msg.header.frame_id.c_str(), cfg_.map_frame.c_str());
             return;
           }
           const auto& q = msg.pose.pose.orientation;
           const Eigen::Quaterniond orientation(q.w, q.x, q.y, q.z);
           if (orientation.norm() < 1e-6) {
-            RCLCPP_WARN(node_.get_logger(), "ignoring /initialpose with invalid orientation");
+            RCLCPP_WARN(node_.get_logger(), "[三维定位] 忽略 /initialpose：四元数姿态无效");
             return;
           }
           zhao_lio_backend::Pose pose = zhao_lio_backend::Pose::Identity();
@@ -68,7 +68,7 @@ class BackendRunner {
             pending_initial_pose_ = pose;
           }
           RCLCPP_INFO(node_.get_logger(),
-                      "received trusted initial pose (%.3f, %.3f, %.3f); waiting for next LIO frame",
+                      "[三维定位] 收到外部初始位姿 (%.3f, %.3f, %.3f)，等待下一帧点云触发精配准...",
                       pose.translation().x(), pose.translation().y(), pose.translation().z());
         });
     srv_save_ = node_.create_service<std_srvs::srv::Trigger>("/zhao_lio/backend/save_map",

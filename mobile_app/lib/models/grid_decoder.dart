@@ -44,9 +44,9 @@ class MapViewport {
 
 /// 解码服务端下发的 zlib_u8_b64 三值栅格并转换为 Y 轴翻转后的 RGBA8888 字节缓冲。
 ///
-/// - 255 (-1): 未知区域 -> 透明深灰蓝（便于叠加在世界 1m 网格上）
-/// - 0       : 空闲可通行 -> 亮灰白 (#DCE3EC)
-/// - 100     : 障碍墙体 -> 深黑 (#0B0E14)
+/// - 255 (-1): 未知区域 -> 完全透明（直接露出底层深色 1m 世界网格）
+/// - 0       : 空闲可通行 -> 完全透明（不绘制白色背景底图，仅保留点云轮廓）
+/// - 100     : 障碍点云 -> 高对比冰青白点云色 (#B6E0F8)
 Uint8List decodeGridToRgba(String dataB64, int width, int height) {
   if (width <= 0 || height <= 0 || dataB64.isEmpty) {
     return Uint8List(0);
@@ -68,23 +68,12 @@ Uint8List decodeGridToRgba(String dataB64, int width, int height) {
 
     for (int col = 0; col < width; col++) {
       final cell = rawBytes[srcRowOffset + col];
-      final outIdx = dstRowOffset + col * 4;
       if (cell == 100) {
-        rgba[outIdx] = 11;
-        rgba[outIdx + 1] = 14;
-        rgba[outIdx + 2] = 20;
-        rgba[outIdx + 3] = 255;
-      } else if (cell == 0) {
-        rgba[outIdx] = 220;
-        rgba[outIdx + 1] = 227;
-        rgba[outIdx + 2] = 236;
-        rgba[outIdx + 3] = 240;
-      } else {
-        // 未知区域设为半透明，透出底层 1m 世界网格
-        rgba[outIdx] = 30;
-        rgba[outIdx + 1] = 36;
-        rgba[outIdx + 2] = 48;
-        rgba[outIdx + 3] = 90;
+        final outIdx = dstRowOffset + col * 4;
+        rgba[outIdx] = 182;
+        rgba[outIdx + 1] = 224;
+        rgba[outIdx + 2] = 248;
+        rgba[outIdx + 3] = 245;
       }
     }
   }

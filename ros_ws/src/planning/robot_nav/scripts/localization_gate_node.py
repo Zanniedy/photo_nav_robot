@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """真机定位安全闸门。
 
-导航栈只有在 Zhao-LIO-X5 后端报告 localized/normal 后才由 lifecycle manager 启动。
-速度命令也必须经过本节点；定位丢失、导航栈未启动或命令超时都会输出零速。
+导航栈只有在 Zhao-LIO-X5 后端报告 localized/normal (trusted) 后才由 lifecycle manager 启动。
+导航控制器速度命令经过本节点同步转发；定位丢失、导航栈未就绪或控制器心跳超时会立即下发零速刹停，
+而在空闲态绝不持续刷零速，从而不干扰手机摇杆或人工遥控，也避免双定时器异步拍频抖动。
 """
 
 import json
@@ -10,7 +11,10 @@ import time
 
 import rclpy
 from geometry_msgs.msg import Twist
-from nav2_msgs.srv import ManageLifecycleNodes
+try:
+    from nav2_msgs.srv import ManageLifecycleNodes
+except ImportError:
+    ManageLifecycleNodes = None
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
@@ -21,6 +25,14 @@ LOCALIZED_STATES = frozenset(('tracking', 'localized', 'normal', 'obs_degraded')
 
 def zero_twist():
     return Twist()
+
+
+def _is_nonzero_twist(msg: Twist) -> bool:
+    return (
+        abs(msg.linear.x) > 1e-4
+        or abs(msg.linear.y) > 1e-4
+        or abs(msg.angular.z) > 1e-4
+    )
 
 
 def parse_localization_state(raw: str) -> tuple[str, bool, str]:
@@ -52,13 +64,13 @@ def is_state_fresh(last_state_time: float, now: float, state_timeout: float) -> 
 
 
 class LocalizationGateNode(Node):
-    def __init__(self):
-        super().__init__('localization_gate')
+    def __init__(self, *, context=None):
+        super().__init__('localization_gate', context=context)
         self.declare_parameter('state_topic', '/localizer/state')
         self.declare_parameter('input_cmd_vel_topic', '/localization_gate/input_cmd_vel')
         self.declare_parameter('output_cmd_vel_topic', '/cmd_vel')
         self.declare_parameter('lifecycle_service', '/lifecycle_manager_navigation/manage_nodes')
-        self.declare_parameter('cmd_timeout', 0.5)
+        self.declare_parameter('cmd_timeout', 0.6)
         self.declare_parameter('state_timeout', -1.0)
         self.declare_parameter('state_transient_local', False)
         self.declare_parameter('publish_rate', 20.0)
@@ -66,7 +78,8 @@ class LocalizationGateNode(Node):
         state_topic = self.get_parameter('state_topic').value
         input_topic = self.get_parameter('input_cmd_vel_topic').value
         output_topic = self.get_parameter('output_cmd_vel_topic').value
-        service_name = self.get_parameter('lifecycle_service').value
+        service_name = str(self.get_parameter('lifecycle_service').value or '').strip()
+        self._direct_mode = (service_name == '') or (ManageLifecycleNodes is None)
         self.cmd_timeout = float(self.get_parameter('cmd_timeout').value)
         is_backend_latched = (
             bool(self.get_parameter('state_transient_local').value)
@@ -84,6 +97,7 @@ class LocalizationGateNode(Node):
         self._last_state_time = 0.0
         self._last_cmd = None
         self._last_cmd_time = 0.0
+        self._active_stream = False
         self._nav_ready = False
         self._nav_started = False
         self._lifecycle_future = None
@@ -102,12 +116,26 @@ class LocalizationGateNode(Node):
         self.cmd_sub = self.create_subscription(Twist, input_topic, self._on_cmd, 10)
         self.cmd_pub = self.create_publisher(Twist, output_topic, 10)
         self.status_pub = self.create_publisher(String, '/localization_gate/status', 10)
-        self.lifecycle_client = self.create_client(ManageLifecycleNodes, service_name)
-        self.timer = self.create_timer(1.0 / float(self.get_parameter('publish_rate').value), self._tick)
+        self.lifecycle_client = (
+            None if self._direct_mode
+            else self.create_client(ManageLifecycleNodes, service_name)
+        )
+        self.timer = self.create_timer(
+            1.0 / float(self.get_parameter('publish_rate').value), self._tick
+        )
 
+        mode_desc = '直通模式(无Nav2)' if self._direct_mode else f'Nav2生命周期({service_name})'
         self.get_logger().info(
-            f'安全闸门启动：{state_topic} -> {input_topic} -> {output_topic}; '
-            '初始状态 LOST，等待定位通过')
+            f'[定位安全闸门] 已启动({mode_desc})：{state_topic} -> {input_topic} -> {output_topic}；'
+            '当前未定位，等待三维重定位通过...'
+        )
+
+    def _flush_stop_if_active(self) -> None:
+        if self._active_stream:
+            self.cmd_pub.publish(zero_twist())
+            self._active_stream = False
+        self._last_cmd = None
+        self._last_cmd_time = 0.0
 
     def _on_state(self, message):
         state, localized, reason = parse_localization_state(message.data)
@@ -116,21 +144,32 @@ class LocalizationGateNode(Node):
         self._state_reason = reason
         self._last_state_time = time.monotonic()
         self._localized = localized
-        if changed and not localized:
-            self._last_cmd = None
-            self._last_cmd_time = 0.0
+        if self._direct_mode:
+            self._nav_ready = localized
+            self._nav_started = self._nav_started or localized
+        if not localized:
+            self._flush_stop_if_active()
         if changed:
             self._desired_nav = localized
             if localized:
-                self.get_logger().info('定位通过，申请启动 Nav2')
+                if self._direct_mode:
+                    self.get_logger().info('[定位安全闸门] 三维重定位已可信通过，直通放行规划控制速度')
+                else:
+                    self.get_logger().info('[定位安全闸门] 三维重定位已可信通过，申请激活全局规划器')
             else:
-                self.get_logger().warn(f'定位未通过（{state}），停止底盘并暂停 Nav2')
+                self.get_logger().warn(
+                    f'[定位安全闸门] 定位未就绪或不可信（状态={state}），拦截自动导航速度并刹停'
+                )
 
-    def _on_cmd(self, message):
-        if not self._localized:
+    def _on_cmd(self, message: Twist):
+        if not (self._localized and self._nav_ready):
+            self._flush_stop_if_active()
             return
+        now = time.monotonic()
         self._last_cmd = message
-        self._last_cmd_time = time.monotonic()
+        self._last_cmd_time = now
+        self.cmd_pub.publish(message)
+        self._active_stream = _is_nonzero_twist(message)
 
     def _request_lifecycle(self, command):
         if self._lifecycle_future is not None:
@@ -148,14 +187,12 @@ class LocalizationGateNode(Node):
         try:
             success = bool(future.result().success)
         except Exception as exc:  # noqa: BLE001
-            self.get_logger().error(f'Nav2 lifecycle 调用失败: {exc}')
+            self.get_logger().error(f'[定位安全闸门] Nav2 生命周期服务调用失败: {exc}')
             success = False
 
         if self._lifecycle_command == ManageLifecycleNodes.Request.PAUSE:
             self._nav_ready = False
             if success:
-                # PAUSE 后节点仍是已配置状态，下一次定位通过应使用 RESUME，
-                # 不能再用 STARTUP（否则会重复 configure）。
                 self._nav_started = True
             return
 
@@ -163,20 +200,19 @@ class LocalizationGateNode(Node):
             self._nav_ready = success
             self._nav_started = self._nav_started or success
             if success:
-                self.get_logger().info('Nav2 已启动，允许接受导航 goal')
+                self.get_logger().info('[定位安全闸门] 全局规划器已就绪，允许下发导航目标 (/goal_pose)')
             else:
-                self.get_logger().error('Nav2 启动失败，继续保持零速')
+                self.get_logger().error('[定位安全闸门] 全局规划器激活失败，继续拦截导航速度')
         elif success:
             self._nav_started = True
 
-    def _publish_status(self):
+    def _publish_status(self, now: float):
         message = String()
         message.data = json.dumps({
             'state': self._state,
             'localized': self._localized,
             'nav_ready': self._nav_ready,
-            'cmd_fresh': self._last_cmd is not None and
-                         time.monotonic() - self._last_cmd_time <= self.cmd_timeout,
+            'cmd_fresh': self._last_cmd is not None and (now - self._last_cmd_time) <= self.cmd_timeout,
             'reason': self._state_reason,
         }, ensure_ascii=False, separators=(',', ':'))
         self.status_pub.publish(message)
@@ -187,21 +223,27 @@ class LocalizationGateNode(Node):
         if not state_fresh:
             self._localized = False
             self._desired_nav = False
-            self._last_cmd = None
+            if self._direct_mode:
+                self._nav_ready = False
+            self._flush_stop_if_active()
 
-        if self._localized and self._desired_nav and not self._nav_ready:
-            command = (ManageLifecycleNodes.Request.RESUME
-                       if self._nav_started else ManageLifecycleNodes.Request.STARTUP)
+        if self._direct_mode:
+            self._nav_ready = self._localized
+        elif self._localized and self._desired_nav and not self._nav_ready:
+            command = (
+                ManageLifecycleNodes.Request.RESUME
+                if self._nav_started
+                else ManageLifecycleNodes.Request.STARTUP
+            )
             self._request_lifecycle(command)
         elif not self._localized and self._nav_started and self._nav_ready:
             self._request_lifecycle(ManageLifecycleNodes.Request.PAUSE)
 
-        fresh_cmd = self._last_cmd is not None and now - self._last_cmd_time <= self.cmd_timeout
-        if self._localized and self._nav_ready and fresh_cmd:
-            self.cmd_pub.publish(self._last_cmd)
-        else:
-            self.cmd_pub.publish(zero_twist())
-        self._publish_status()
+        if self._active_stream:
+            if not (self._localized and self._nav_ready) or (now - self._last_cmd_time) > self.cmd_timeout:
+                self._flush_stop_if_active()
+
+        self._publish_status(now)
 
 
 def main():
@@ -212,7 +254,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        node.cmd_pub.publish(zero_twist())
+        node._flush_stop_if_active()
         node.destroy_node()
         rclpy.try_shutdown()
 

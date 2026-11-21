@@ -65,3 +65,8 @@ mobile_app/android/.gradle/
 mobile_app/android/local.properties
 Max_robot.apk
 Max_robot.apk.version
+
+# Nested third-party checkouts
+ros_ws/src/3rdparty/spdlog/
+ros_ws/src/3rdparty/libpointmatcher/
+ros_ws/src/3rdparty/pangolin/

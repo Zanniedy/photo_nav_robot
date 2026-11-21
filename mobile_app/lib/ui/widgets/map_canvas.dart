@@ -11,8 +11,16 @@ class MapCanvas extends StatefulWidget {
   final ui.Image? mapImage;
   final Pose2D? robotPose;
   final String? activeTargetId;
+  final bool initialPoseMode;
+  final bool markPointMode;
+  final Pose2D? pendingInitialPose;
   final void Function(WayPoint point)? onPointTap;
   final void Function(double worldX, double worldY)? onMapLongPress;
+  final void Function(double worldX, double worldY)? onMapTapToMark;
+  final void Function(double worldX, double worldY, double yaw)?
+      onInitialPosePicked;
+  final VoidCallback? onCancelInitialPoseMode;
+  final VoidCallback? onCancelMarkPointMode;
 
   const MapCanvas({
     super.key,
@@ -20,8 +28,15 @@ class MapCanvas extends StatefulWidget {
     required this.mapImage,
     required this.robotPose,
     this.activeTargetId,
+    this.initialPoseMode = false,
+    this.markPointMode = false,
+    this.pendingInitialPose,
     this.onPointTap,
     this.onMapLongPress,
+    this.onMapTapToMark,
+    this.onInitialPosePicked,
+    this.onCancelInitialPoseMode,
+    this.onCancelMarkPointMode,
   });
 
   @override
@@ -39,6 +54,31 @@ class _MapCanvasState extends State<MapCanvas> {
 
   double _scaleStartPpm = 52.0;
   Offset? _lastFocalPoint;
+
+  // RViz 风格“2D Pose Estimate”按住拖动朝向箭头状态
+  Offset? _dragInitStartScreen;
+  Offset? _dragInitCurrentScreen;
+  bool _dragInitCancelledByZoom = false;
+
+  @override
+  void didUpdateWidget(covariant MapCanvas oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.initialPoseMode && widget.initialPoseMode) {
+      // 进入设初值模式时冻结当前视角，防止重定位噪点拉扯画布
+      if (_followRobot) {
+        _freeCamX = widget.robotPose?.x ?? 0.0;
+        _freeCamY = widget.robotPose?.y ?? 0.0;
+        _followRobot = false;
+      }
+      _dragInitStartScreen = null;
+      _dragInitCurrentScreen = null;
+      _dragInitCancelledByZoom = false;
+    } else if (oldWidget.initialPoseMode && !widget.initialPoseMode) {
+      _dragInitStartScreen = null;
+      _dragInitCurrentScreen = null;
+      _dragInitCancelledByZoom = false;
+    }
+  }
 
   double get _effectiveCamX =>
       _followRobot ? (widget.robotPose?.x ?? 0.0) : _freeCamX;
@@ -66,14 +106,48 @@ class _MapCanvasState extends State<MapCanvas> {
   void _onScaleStart(ScaleStartDetails details) {
     _scaleStartPpm = _pixelsPerMeter;
     _lastFocalPoint = details.localFocalPoint;
+    if (widget.initialPoseMode) {
+      setState(() {
+        if (details.pointerCount == 1) {
+          _dragInitStartScreen = details.localFocalPoint;
+          _dragInitCurrentScreen = details.localFocalPoint;
+          _dragInitCancelledByZoom = false;
+        } else {
+          _dragInitStartScreen = null;
+          _dragInitCurrentScreen = null;
+          _dragInitCancelledByZoom = true;
+        }
+      });
+    }
   }
 
   void _onScaleUpdate(ScaleUpdateDetails details) {
     setState(() {
       if (details.pointerCount >= 2 || (details.scale - 1.0).abs() > 0.01) {
-        // 双指捏合放大/缩小：保持当前跟随状态不变
+        if (widget.initialPoseMode) {
+          _dragInitStartScreen = null;
+          _dragInitCurrentScreen = null;
+          _dragInitCancelledByZoom = true;
+        }
+        // 双指捏合放大/缩小（设初值模式下也允许双指平移地图）
         _pixelsPerMeter =
             (_scaleStartPpm * details.scale).clamp(_minPpm, _maxPpm);
+        if (widget.initialPoseMode && _lastFocalPoint != null) {
+          final delta = details.localFocalPoint - _lastFocalPoint!;
+          if (delta.distance > 1.0) {
+            if (_followRobot) {
+              _freeCamX = widget.robotPose?.x ?? 0.0;
+              _freeCamY = widget.robotPose?.y ?? 0.0;
+              _followRobot = false;
+            }
+            _freeCamX -= delta.dx / _pixelsPerMeter;
+            _freeCamY += delta.dy / _pixelsPerMeter;
+          }
+        }
+      } else if (widget.initialPoseMode) {
+        if (!_dragInitCancelledByZoom && _dragInitStartScreen != null) {
+          _dragInitCurrentScreen = details.localFocalPoint;
+        }
       } else if (details.pointerCount == 1 && _lastFocalPoint != null) {
         final delta = details.localFocalPoint - _lastFocalPoint!;
         if (delta.distance > 1.5) {
@@ -90,7 +164,49 @@ class _MapCanvasState extends State<MapCanvas> {
     });
   }
 
+  void _onScaleEnd(ScaleEndDetails details, Size canvasSize) {
+    if (!widget.initialPoseMode) return;
+    final start = _dragInitStartScreen;
+    final current = _dragInitCurrentScreen;
+    final cancelled = _dragInitCancelledByZoom;
+    setState(() {
+      _dragInitStartScreen = null;
+      _dragInitCurrentScreen = null;
+      _dragInitCancelledByZoom = false;
+    });
+    if (cancelled || start == null || current == null) return;
+    if ((current - start).distance < 12.0) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('请按住机器人位置并朝车头方向拖动箭头松手'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      return;
+    }
+    final vp = _viewport;
+    final wStart = vp.screenToWorld(start.dx, start.dy, canvasSize);
+    final wEnd = vp.screenToWorld(current.dx, current.dy, canvasSize);
+    final yaw = math.atan2(wEnd.dy - wStart.dy, wEnd.dx - wStart.dx);
+    widget.onInitialPosePicked?.call(wStart.dx, wStart.dy, yaw);
+  }
+
   void _handleTapUp(TapUpDetails details, Size canvasSize) {
+    if (widget.initialPoseMode) return;
+    if (widget.markPointMode) {
+      final cb = widget.onMapTapToMark;
+      if (cb != null) {
+        final w = _viewport.screenToWorld(
+          details.localPosition.dx,
+          details.localPosition.dy,
+          canvasSize,
+        );
+        cb(w.dx, w.dy);
+      }
+      return;
+    }
     final map = widget.mapData;
     final cb = widget.onPointTap;
     if (map == null || cb == null || map.points.isEmpty) {
@@ -116,6 +232,7 @@ class _MapCanvasState extends State<MapCanvas> {
   }
 
   void _handleLongPressStart(LongPressStartDetails details, Size canvasSize) {
+    if (widget.initialPoseMode) return;
     final cb = widget.onMapLongPress;
     if (cb == null) return;
     final w = _viewport.screenToWorld(
@@ -140,6 +257,7 @@ class _MapCanvasState extends State<MapCanvas> {
               behavior: HitTestBehavior.opaque,
               onScaleStart: _onScaleStart,
               onScaleUpdate: _onScaleUpdate,
+              onScaleEnd: (d) => _onScaleEnd(d, canvasSize),
               onTapUp: (d) => _handleTapUp(d, canvasSize),
               onLongPressStart: (d) => _handleLongPressStart(d, canvasSize),
               child: CustomPaint(
@@ -150,33 +268,161 @@ class _MapCanvasState extends State<MapCanvas> {
                   image: widget.mapImage,
                   robotPose: pose,
                   activeTargetId: widget.activeTargetId,
+                  pendingInitialPose: widget.pendingInitialPose,
+                  dragInitStartScreen: _dragInitStartScreen,
+                  dragInitCurrentScreen: _dragInitCurrentScreen,
                 ),
               ),
             ),
-            // 左上角实时位姿与操作提示 HUD
-            Positioned(
-              top: 10,
-              left: 10,
-              child: IgnorePointer(
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: const Color(0xBB111622),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: const Color(0x443B4A62)),
+            // 左上角实时位姿或设初值模式引导条
+            if (widget.initialPoseMode)
+              Positioned(
+                top: 10,
+                left: 10,
+                right: 60,
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xEE3A2708),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: const Color(0xFFFFB020),
+                        width: 1.4,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.explore,
+                          size: 16,
+                          color: Colors.amberAccent,
+                        ),
+                        const SizedBox(width: 6),
+                        const Flexible(
+                          child: Text(
+                            '设初值模式：单指按住车体位置并向车头拖动松手（双指可缩放/移图）',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: Colors.amberAccent,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        if (widget.onCancelInitialPoseMode != null) ...[
+                          const SizedBox(width: 8),
+                          InkWell(
+                            onTap: widget.onCancelInitialPoseMode,
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              child: Text(
+                                '取消',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
-                  child: Text(
-                    'X: ${pose.x.toStringAsFixed(2)}m   Y: ${pose.y.toStringAsFixed(2)}m   朝向: $deg°'
-                    '   |   ${_followRobot ? "视角跟随中" : "自由漫游（点右侧准星回中心）"}   |   长按地图可选点',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      color: Color(0xFFD0DCEB),
+                ),
+              )
+            else if (widget.markPointMode)
+              Positioned(
+                top: 10,
+                left: 10,
+                right: 60,
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xEE0B2E3A),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: const Color(0xFF00E5FF),
+                        width: 1.4,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.add_location_alt,
+                          size: 16,
+                          color: Colors.cyanAccent,
+                        ),
+                        const SizedBox(width: 6),
+                        const Flexible(
+                          child: Text(
+                            '地图选点标点模式：直接轻点地图任意位置即可新增点位（双指缩放/单指移图）',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: Colors.cyanAccent,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        if (widget.onCancelMarkPointMode != null) ...[
+                          const SizedBox(width: 8),
+                          InkWell(
+                            onTap: widget.onCancelMarkPointMode,
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              child: Text(
+                                '完成',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              )
+            else
+              Positioned(
+                top: 10,
+                left: 10,
+                child: IgnorePointer(
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: const Color(0xBB111622),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: const Color(0x443B4A62)),
+                    ),
+                    child: Text(
+                      'X: ${pose.x.toStringAsFixed(2)}m   Y: ${pose.y.toStringAsFixed(2)}m   朝向: $deg°'
+                      '   |   ${_followRobot ? "视角跟随中" : "自由漫游（点右侧准星回中心）"}   |   长按地图可选点',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: Color(0xFFD0DCEB),
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
             // 右上角放大 / 缩小 / 跟随回中心快捷按钮组
             Positioned(
               top: 10,
@@ -256,6 +502,9 @@ class _WorldFollowPainter extends CustomPainter {
   final ui.Image? image;
   final Pose2D robotPose;
   final String? activeTargetId;
+  final Pose2D? pendingInitialPose;
+  final Offset? dragInitStartScreen;
+  final Offset? dragInitCurrentScreen;
 
   _WorldFollowPainter({
     required this.viewport,
@@ -263,6 +512,9 @@ class _WorldFollowPainter extends CustomPainter {
     required this.image,
     required this.robotPose,
     required this.activeTargetId,
+    this.pendingInitialPose,
+    this.dragInitStartScreen,
+    this.dragInitCurrentScreen,
   });
 
   void _drawWorldGrid(Canvas canvas, Size size) {
@@ -461,6 +713,97 @@ class _WorldFollowPainter extends CustomPainter {
       ..lineTo(right.dx, right.dy)
       ..close();
     canvas.drawPath(arrow, Paint()..color = const Color(0xFF00E5FF));
+
+    // 4. 若已下发待验证初值，绘制橙色参考箭头
+    if (pendingInitialPose != null) {
+      final pc = viewport.worldToScreen(
+        pendingInitialPose!.x,
+        pendingInitialPose!.y,
+        size,
+      );
+      final pa = -pendingInitialPose!.yaw;
+      const double len = 34.0;
+      final tipP = Offset(pc.dx + math.cos(pa) * len, pc.dy + math.sin(pa) * len);
+      final pPaint = Paint()
+        ..color = const Color(0xCCFFB020)
+        ..strokeWidth = 2.6
+        ..strokeCap = StrokeCap.round;
+      canvas.drawCircle(pc, 7.0, Paint()..color = const Color(0x55FFB020));
+      canvas.drawLine(pc, tipP, pPaint);
+      final wing1 = Offset(
+        tipP.dx + math.cos(pa + 2.55) * 10.0,
+        tipP.dy + math.sin(pa + 2.55) * 10.0,
+      );
+      final wing2 = Offset(
+        tipP.dx + math.cos(pa - 2.55) * 10.0,
+        tipP.dy + math.sin(pa - 2.55) * 10.0,
+      );
+      canvas.drawLine(tipP, wing1, pPaint);
+      canvas.drawLine(tipP, wing2, pPaint);
+    }
+
+    // 5. 正在拖动设定初始位姿时的实时发光箭头与坐标/角度读数
+    if (dragInitStartScreen != null && dragInitCurrentScreen != null) {
+      final s = dragInitStartScreen!;
+      final e = dragInitCurrentScreen!;
+      final delta = e - s;
+      final dist = delta.distance;
+      final wStart = viewport.screenToWorld(s.dx, s.dy, size);
+
+      canvas.drawCircle(s, 14.0, Paint()..color = const Color(0x44FFB020));
+      canvas.drawCircle(
+        s,
+        7.5,
+        Paint()..color = const Color(0xFFFFB020),
+      );
+      canvas.drawCircle(
+        s,
+        7.5,
+        Paint()
+          ..color = Colors.white
+          ..strokeWidth = 1.8
+          ..style = PaintingStyle.stroke,
+      );
+
+      String label;
+      if (dist >= 12.0) {
+        final angle = math.atan2(delta.dy, delta.dx);
+        final worldYawDeg = (-angle * 180.0 / math.pi).round();
+        final shaftPaint = Paint()
+          ..color = const Color(0xFFFFCA28)
+          ..strokeWidth = 3.5
+          ..strokeCap = StrokeCap.round;
+        canvas.drawLine(s, e, shaftPaint);
+        final head1 = Offset(
+          e.dx + math.cos(angle + 2.55) * 14.0,
+          e.dy + math.sin(angle + 2.55) * 14.0,
+        );
+        final head2 = Offset(
+          e.dx + math.cos(angle - 2.55) * 14.0,
+          e.dy + math.sin(angle - 2.55) * 14.0,
+        );
+        canvas.drawLine(e, head1, shaftPaint);
+        canvas.drawLine(e, head2, shaftPaint);
+        label =
+            '(${wStart.dx.toStringAsFixed(2)}, ${wStart.dy.toStringAsFixed(2)})  $worldYawDeg°';
+      } else {
+        label = '拖动指向车头朝向...';
+      }
+
+      final tp = TextPainter(
+        text: TextSpan(
+          text: label,
+          style: const TextStyle(
+            color: Colors.amberAccent,
+            fontSize: 12,
+            fontWeight: FontWeight.bold,
+            shadows: [Shadow(blurRadius: 5, color: Colors.black)],
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, Offset(s.dx + 14, s.dy - tp.height - 10));
+    }
   }
 
   @override
@@ -473,6 +816,11 @@ class _WorldFollowPainter extends CustomPainter {
         oldDelegate.robotPose.x != robotPose.x ||
         oldDelegate.robotPose.y != robotPose.y ||
         oldDelegate.robotPose.yaw != robotPose.yaw ||
-        oldDelegate.activeTargetId != activeTargetId;
+        oldDelegate.activeTargetId != activeTargetId ||
+        oldDelegate.pendingInitialPose?.x != pendingInitialPose?.x ||
+        oldDelegate.pendingInitialPose?.y != pendingInitialPose?.y ||
+        oldDelegate.pendingInitialPose?.yaw != pendingInitialPose?.yaw ||
+        oldDelegate.dragInitStartScreen != dragInitStartScreen ||
+        oldDelegate.dragInitCurrentScreen != dragInitCurrentScreen;
   }
 }

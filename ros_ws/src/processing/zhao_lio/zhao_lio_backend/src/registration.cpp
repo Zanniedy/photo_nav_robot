@@ -17,10 +17,17 @@ constexpr std::size_t kUnbounded = std::numeric_limits<std::size_t>::max() / 4;
 struct Normal {
   Mat6 H = Mat6::Zero();
   Vec6 b = Vec6::Zero();
-  int matched = 0, inliers = 0;
+  int matched = 0, inliers = 0, tight_inliers = 0, wall_inliers = 0, near_map = 0;
   double sq_in = 0.0;
   void add(const Normal& o) {
-    H += o.H; b += o.b; matched += o.matched; inliers += o.inliers; sq_in += o.sq_in;
+    H += o.H;
+    b += o.b;
+    matched += o.matched;
+    inliers += o.inliers;
+    tight_inliers += o.tight_inliers;
+    wall_inliers += o.wall_inliers;
+    near_map += o.near_map;
+    sq_in += o.sq_in;
   }
 };
 
@@ -54,6 +61,9 @@ Normal accumulate(const zhao_lio::OctVoxMap& map, float res, double plane_thr, d
   const Eigen::Matrix3d R = T.linear();
   const Eigen::Vector3d t = T.translation();
   const float reach2 = (1.5f * res) * (1.5f * res);
+  const float overlap_dist2 = (0.875f * res) * (0.875f * res);  // 0.35 m at fine_resolution = 0.40 m
+  constexpr double kTightThr = 0.08;
+  constexpr double kWallMaxAbsNz = 0.65;
   return tbb::parallel_reduce(
       tbb::blocked_range<std::size_t>(0, src.size(), 256), Normal(),
       [&](const tbb::blocked_range<std::size_t>& r, Normal acc) {
@@ -61,7 +71,16 @@ Normal accumulate(const zhao_lio::OctVoxMap& map, float res, double plane_thr, d
         for (std::size_t k = r.begin(); k != r.end(); ++k) {
           const Eigen::Vector3d s = src[k].cast<double>();
           const Eigen::Vector3d p = R * s + t;
-          map.get_top_k(p.cast<float>(), nn);
+          const Eigen::Vector3f pf = p.cast<float>();
+          map.get_top_k(pf, nn);
+          if (nn.count > 0) {
+            float min_d2 = std::numeric_limits<float>::max();
+            for (int i = 0; i < nn.count; ++i) {
+              const float d2 = (nn.points[i] - pf).squaredNorm();
+              if (d2 < min_d2) min_d2 = d2;
+            }
+            if (min_d2 <= overlap_dist2) ++acc.near_map;
+          }
           if (nn.count < 5 || nn.max_dist2 > reach2) continue;
           Plane3 pl;
           if (!fit_plane_pca(nn, plane_thr, pl)) continue;
@@ -74,7 +93,12 @@ Normal accumulate(const zhao_lio::OctVoxMap& map, float res, double plane_thr, d
           acc.H += w * J.transpose() * J;
           acc.b += w * J.transpose() * e;
           ++acc.matched;
-          if (ae < inlier_thr) { ++acc.inliers; acc.sq_in += e * e; }
+          if (ae < inlier_thr) {
+            ++acc.inliers;
+            acc.sq_in += e * e;
+            if (ae < kTightThr) ++acc.tight_inliers;
+            if (std::abs(pl.n.z()) < kWallMaxAbsNz) ++acc.wall_inliers;
+          }
         }
         return acc;
       },
@@ -109,6 +133,13 @@ void TargetMap::build(const std::vector<Eigen::Vector3f>& pts) {
   coarse_->insert(pts);
   fine_->insert(pts);
   num_points_ = pts.size();
+}
+
+void TargetMap::insert(const std::vector<Eigen::Vector3f>& pts) {
+  if (pts.empty()) return;
+  coarse_->insert(pts);
+  fine_->insert(pts);
+  num_points_ += pts.size();
 }
 
 SqrtInfo observable_sqrt_info(const Mat6& info, const RegistrationParams& p, int* rank) {
@@ -149,8 +180,17 @@ RegistrationResult register_scan(const TargetMap& target, const std::vector<Eige
   }
   out.converged = solve_level(target.fine(), p.fine_resolution, p.fine_plane_thr, p.huber, p.inlier_thr, p.max_iters,
                               source, out.T, last);
+  out.num_matched = last.matched;
   out.num_inliers = last.inliers;
-  out.inlier_ratio = out.num_points > 0 ? static_cast<double>(last.inliers) / out.num_points : 0.0;
+  out.num_tight_inliers = last.tight_inliers;
+  out.wall_inliers = last.wall_inliers;
+  if (out.num_points > 0) {
+    const double inv_n = 1.0 / static_cast<double>(out.num_points);
+    out.inlier_ratio = last.inliers * inv_n;
+    out.tight_inlier_ratio = last.tight_inliers * inv_n;
+    out.wall_inlier_ratio = last.wall_inliers * inv_n;
+    out.map_overlap_ratio = last.near_map * inv_n;
+  }
   out.rmse = last.inliers > 0 ? std::sqrt(last.sq_in / last.inliers) : 0.0;
   const double sigma = std::max(out.rmse, p.sigma_floor);
   const double inflation = std::max(1.0, last.matched / p.n_eff);

@@ -88,17 +88,26 @@ inline double feedforward_u(double v, const SpeedTable& t, double v_min, double 
 }
 
 // 转向前馈，按"是否在前进"在两种映射间连续过渡（moving∈[0,1]）：
-//   静止（原地转）：要克服静摩擦，低于表首速度也给表首 u（起步死区补偿），低于 v_min 归零
-//   行进中：轮子已经在转，没有起步死区，小转向按表首段斜率过原点线性映射，不抬、不归零
-//   旧做法行进中也抬：MPPI 循迹的小修正（0.1~0.3rad/s）被抬到 0.45rad/s 或归零，转向一顿一顿
+//   静止（原地转）：要克服静摩擦，低于表首速度也给表首 u（起步死区补偿），低于 v_min_static 归零
+//   行进中：实车标定显示 MCU 在 vx≠0 时存在 |u_wz|≈0.193 的转向门槛：
+//           - 当 u_moving_floor <= u_first 时在 [u_floor, u_first] 线性插值；
+//           - 当 u_moving_floor > u_first（如实车标定 0.192）时直接抬至 max(u_floor, u_tab)，
+//             紧贴门槛边缘交由陀螺仪 PI 闭环平滑调节，避免小角速度落入死区锁死。
 inline double feedforward_wz(double w, const SpeedTable& t, double v_min_static, double v_min_moving,
-                             double u_max, double moving) {
+                             double u_max, double moving, double u_moving_floor = 0.0) {
     moving = std::clamp(moving, 0.0, 1.0);
     const double a = std::abs(w);
     const double v_min = (1.0 - moving) * v_min_static + moving * v_min_moving;
     if (a < v_min) return 0.0;
     const double u_tab = t.u_of(a);
-    const double u_lin = a < t.v_first() ? a * t.u_of(t.v_first()) / t.v_first() : u_tab;
+    const double u_first = t.u_of(t.v_first());
+    const double u_floor = std::clamp(u_moving_floor, 0.0, u_max);
+    double u_lin = u_tab;
+    if (u_floor > u_first) {
+        u_lin = std::max(u_floor, u_tab);
+    } else if (a < t.v_first()) {
+        u_lin = u_floor + (a / t.v_first()) * (u_first - u_floor);
+    }
     const double u = std::min((1.0 - moving) * u_tab + moving * u_lin, u_max);
     return w > 0.0 ? u : -u;
 }

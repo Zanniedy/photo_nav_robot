@@ -1,325 +1,180 @@
-# 交接文档（2026-11-20 更新）
+# 交接文档（2026-11-21 更新）
 
-> 本节是当前事实的唯一入口。文档后面的内容是历史实验记录；如果与本节冲突，以本节、`docs/navigation-flow.md` 和源码为准。
+> 本节是当前事实的唯一入口。文档后面的内容是历史实验记录；如果与本节冲突，以本节、`docs/navigation-flow.md` 和活跃源码为准。
 
-## 当前结论
+## 1. 当前架构与核心结论
 
-当前方案拆成两个真机 launch，硬件和定位/导航分开启动：
-
-```text
-MID-70 点云/底盘 IMU
-  → `/robot_bringup/mid70_hardware.launch.py`
-  → Zhao-LIO-X5 3D 先验地图重定位
-  → /processing/odometry + map TF
-  → PGM/map.yaml + Nav2 NavFn 全局规划
-  → /planning/global_path
-  → /scan 局部滚动栅格 + 局部 A*
-  → 三阶 Catmull-Rom 局部轨迹
-  → v/w/a 开环速度参考
-  → localization_gate
-  → /cmd_vel
-  → robot_bridge 速度映射
-```
-
-Zhao-LIO-X5 后端是当前唯一信任的定位来源。当前不使用 VIO、AMCL、旧因子图里程计或其他独立定位逻辑。真机默认保持 `/robot/estop=true`，定位未可信前不解除急停。
-
-## 当前已完成
-
-- `ros_ws/src` 按 `input`、`processing`、`planning`、`interfaces`、`application`、`bringup`、`remote`、`legacy` 分层；VIO 包和旧 `fg_odom` 入口已删除。
-- 新增 `ros_ws/src/planning/control/robot_control`，实现点云局部栅格、障碍膨胀、局部 A*、约 `3 m` 局部截断、Catmull-Rom 平滑和速度参考生成。
-- `robot_nav` 的全局规划桥接节点接收 `/goal_pose`，调用 Nav2 `ComputePathToPose`，发布 `/planning/global_path`。
-- 新增 `robot_bringup/launch/mid70_hardware.launch.py`：只启动 MID-70、IMU 输入和底盘桥，不启动 Zhao-LIO、Nav2 或 RViz。
-- 新增 `robot_nav/launch/relocalization.launch.py`：启动静态 TF、点云 `/scan` 投影、Zhao-LIO localization、Nav2 安全闸门、全局路径桥和局部控制器。
-- 后端支持从 `INITIALIZING/LOST` 开始自动匹配；RViz `2D Pose Estimate` 通过 `/initialpose` 提供可信初值后重新匹配，最终仍需点云配准验证。
-- `real_navigation.launch.py` 仍保留作历史总入口，但本轮真机不要和两个拆分 launch 混用。
-- 真机入口向 `robot_bridge` 传入 `cmd_wz_closed_loop=false`、`cmd_vx_adapt=false`；底盘仍保留唯一的速度查表、加速度和 jerk 平滑。
-- `robot_control` 输出 `/planning/local_path`、`/planning/local_costmap`、`/planning/reference_state` 和 `/localization_gate/input_cmd_vel`。
-- 本机已成功编译 `zhao_lio_core`、`zhao_lio_backend`、`zhao_lio_ros2`；全量构建会因本机缺少 Livox SDK 且无法联网下载而中断。
-- 板端旧 `install_mid70` 存在 isolated/merged 路径冲突；当前保留它提供硬件依赖，使用 `install_cross8`/`install_cross9` overlay 提供新 ARM64 后端和控制器，避免误用旧头文件。
-- 已通过 RDK X5 Docker 交叉编译生成 ARM64 `zhao_lio_core`、`zhao_lio_backend`、`zhao_lio_ros2/zhao_lio_node` 和 `robot_control`，部署在板端 `install_cross8`、`install_cross9`。
-- 交叉编译时关闭仅用于 rosbag 回放的 `ZHAO_LIO_BUILD_REPLAY`；真机 `zhao_lio_node` 已成功链接并运行。
-- **新增 RDK X5 局域网任务分拣网关（`ros_ws/src/remote/robot_remote`）**：
-  - 单端口零外部依赖协议栈（`:8765` 纯 Python 3.10 标准库 RFC 6455 WebSocket + 同端口 HTTP OTA `/app/version`、`/app/Max_robot.apk`），不依赖 Web 前端、`rosbridge_server` 或 FastAPI。
-  - 9 状态机（`IDLE`、`MAPPING`、`SAVING_MAP`、`RELOCALIZING`、`NAV_READY`、`PATROLLING`、`PATROL_PAUSED`、`RETURNING_HOME`、`ESTOPPED`）与 22 个整数命令码：高频遥控 `100`；在线建图/录点/设返航点/原子存图 `1001`–`1006`；切导航加载先验地图 `2001`；地图/点位/巡逻路线管理 `3000`–`3006`；单点导航/单次或循环巡逻/暂停继续/停止/手动一键返航 `4001`–`4006`；软件急停 `9001`–`9002`（电量当前固定回报 `100%`，暂不启用低电自动返航）。
-  - 双通道遥控与 `300 ms` 看门狗：`IDLE`/`MAPPING` 发布 `/cmd_vel`（超时或断连立即补发零速）；`NAV_READY`/`PATROL_PAUSED` 发布 `/localization_gate/input_cmd_vel`（受重定位安全闸门保护且不被闸门 20Hz 零速覆盖）；未启 SLAM 时自动融合 `/robot/yaw` 与速度积分回传位姿。
-  - 低开销 2D 栅格编码（`zlib_u8_b64`，约 `2–10 KB/帧`，建图期每 `3.0 s` 推流，进入导航推一次静态底图）；`1004 SAVE_MAP` 在 `~/max_robot/maps/<map_name>/` 原子产出 3D 地图包（`map.pcd`/`keyframes.txt`/`clouds.bin`）+ 对齐三值栅格（`map.pgm`/`map.yaml`）+ 点位路线库（`points.json`）。
-  - 修复 `ros_ws/src/planning/robot_nav/scripts/localization_gate_node.py`：`/zhao_lio/backend/state` 改为 `TRANSIENT_LOCAL` QoS 订阅、拒绝 `'untrusted'` 子串、默认 `state_timeout=0.0`（适配后端仅在状态跳变时发布 latched 字符串）。
-  - 提供 `pure_control.launch.py`（仅底盘串口桥 + 手机网关，不启雷达/SLAM）、`mobile_gateway.launch.py`（常驻硬件 + 网关总入口，按命令码互斥启停 `mapping_session.launch.py` / `nav_session.launch.py`）以及无硬件仿真 `mobile_gateway --mock`（带实时终端日志）。50 项 `pytest` 单测与集成测试全部通过。
-- **新增 `Max_robot` 手机遥控与任务管理 App（`mobile_app/` → `Max_robot.apk`）**：
-  - 自定义 `Max_robot` 图标与包名，锁定横屏（`sensorLandscape`）遥控器布局：顶部状态/任务快捷栏 + 全屏世界坐标地图画布（`Max_robot` 图标默认居中、视角随车移动、`1 m`/`5 m` 米制网格、双指缩放与 `+`/`-`/回中、长按画布任意位置直接导航/录点/设返航点）+ 底部左右双圆盘独立多点触控摇杆（左手圆盘前后控制 `Vx`，右手圆盘左右控制转向 `Wz`，`15 Hz` 混控）+ 右侧滑出抽屉（手机端闭环完成建图、地图切换删除、点位增删设返航点、巡逻路线增删启动）+ 局域网一键 OTA 下载自更新。
-  - 5 项 `flutter test` 单测通过；独立工具链置于 `.android_flutter_sdk/`，一键打包脚本 `tools/build_apk.sh` 输出仓库根目录 `Max_robot.apk`（当前构建号 `20261120_002406`，约 49 MB）。
-
-## 目录和入口
+系统已**彻底移除 Nav2（`map_server`、`planner_server`、`lifecycle_manager`）与旧几何控制器**，切换为**三层同源架构 + 自研 C++17/Eigen3 规控一体化栈（`robot_planner_mpc`）+ 底盘闭环标定映射 + 巡逻人脸打招呼（LED + 语音）**：
 
 ```text
-ros_ws/src/input/       MID-70 驱动、输入适配、底盘桥
-ros_ws/src/processing/  Zhao-LIO、点云和地图处理
-ros_ws/src/planning/    robot_nav、robot_control、robot_topo_planner
-ros_ws/src/bringup/     真机/仿真 launch 和配置
-ros_ws/src/remote/      robot_remote 局域网手机任务分拣网关（:8765 WS + HTTP OTA）
-ros_ws/src/interfaces/  ROS 消息、服务和动作
-mobile_app/             Max_robot Flutter 手机横屏遥控与任务管理 App 源码
-Max_robot.apk           最新编译好的 Android 安装包（配合 Max_robot.apk.version）
-tools/build_apk.sh      手机 APK 一键编译与构建号写入脚本
-docs/navigation-flow.md 当前导航流程、话题和安全边界
-docs/superpowers/specs/ 手机任务网关与 Flutter App 设计规范文档
-tools/test_relocat.sh   板端无头重定位/导航启动脚本
-tools/rdk_cross_build.sh RDK X5 交叉构建和部署辅助脚本
+                       ┌───────────────────────────────────────────────────────────────┐
+                       │ 链路 A：定位与静态先验维护（统一用 Zhao-LIO 去畸变点云）       │
+MID-70 + 底盘 IMU ───► │ Zhao-LIO 前端 ESKF + 3D 重定位后端（唯一可信定位源）           │
+(/input/lidar, /imu)   │   ├─► Home/手机人工拖箭头初值(3007) 2.5m 精配准 → 失败回退全局 │
+                       │   ├─► /processing/odometry + map TF + /zhao_lio/backend/state │
+                       │   └─► 定位良好门控下局部原子更新 map.pcd + map.pgm             │
+                       └──────────────────────────────┬────────────────────────────────┘
+                                                      │ 静态 map.pgm（仅作软代价先验，绝不误判死路）
+                       ┌──────────────────────────────▼────────────────────────────────┐
+                       │ 链路 B：自研 C++17 规控一体化栈（robot_planner_mpc, 20Hz）     │
+原始 /input/lidar ───► │ /scan (< 5ms) ─► Felzenszwalb-Huttenlocher 局部 2D ESDF       │
+                       │   ├─► 软硬分层 A*（静态图软惩罚 + 局部 ESDF 硬避障 + 6.5m 滚动）│
+                       │   ├─► MINCO s=2 三次时空联合优化（C² 连续 p,v,a,yaw,w,alpha）  │
+                       │   ├─► 空间最近点投影 + 误差态 LTV-MPC（20步 1.0s 高阻尼 QP）   │
+                       │   └─► 双触发脱困后退 0.30m（规划受阻 2.2s 或物理卡死 3.0s）    │
+                       └──────────────────────────────┬────────────────────────────────┘
+                                                      ▼
+                       localization_gate（直通模式无Nav2，可信放行、失锁单次刹停）
+                                                      ▼
+                       /cmd_vel ──► robot_bridge（实测查表 + 100Hz 陀螺 PI 闭环线性化）
+
+                       ┌───────────────────────────────────────────────────────────────┐
+                       │ 链路 C：常驻 LED + 巡逻遇人识别打招呼（mobile_gateway 编排）   │
+USB 相机 + /scan ────► │ camera_node + person_tracker（BPU YOLO26s + YuNet 人脸）       │
+                       │   └─► /person/state ─► PatrolGreeter（仅巡逻态触发）           │
+                       │         ├─► 暂停巡逻 → planner_mpc 走至人前 1.5m               │
+                       │         ├─► /led/text ("hello i am max") + USB音箱 greet_zh.wav│
+                       │         └─► 停留 8s → /led/eyes 蓝眼睛 → 自动续跑原巡逻点      │
+                       └───────────────────────────────────────────────────────────────┘
 ```
 
-拆分后的真机入口（RViz + 自定义局部控制器路线）：
+核心准则：
+- **唯一可信定位源**：`zhao_lio` 3D 后端（不使用 VIO、AMCL 或旧 `fg_odom`）。`/zhao_lio/backend/state` 保持机器状态字符串契约（`"NORMAL trusted"` 等）供安全闸门直通解析，所有节点终端日志统一输出中文。
+- **点云数据源硬性边界**：定位/重定位/地图局部更新统一用 `zhao_lio` 处理后点云；实时局部避障（`/scan` → ESDF）保持用原始 `/input/lidar` 外参调平去地面点云（`z ∈ [0.18, 1.40] m`）。
+- **静态图软先验、实时感知硬避障**：陈旧静态 `map.pgm` 仅在 A\* 中叠加软惩罚（`static_obstacle_penalty = 15.0`），不会把远处目标提前判死；实时 `/scan` ESDF 作为硬障碍，抵近确认通道封死才会触发脱困或报错。
+
+## 2. 当前已完成工作清单（截至 2026-11-21）
+
+### 2.1 自研 C++17 规控一体化栈（`ros_ws/src/planning/robot_planner_mpc`，零 Nav2 / 零外部依赖）
+- **局部实时 ESDF**（`src/grid_esdf_map.cpp`）：Felzenszwalb-Huttenlocher $O(N)$ 精确 2D 距离场（`8m × 8m @ 0.05m`），支持双线性距离与解析梯度查询，并自动热重载磁盘更新后的 `map.pgm`。
+- **软硬分层 A\***（`src/astar_planner.cpp`）：静态图软惩罚 + 实时 ESDF 硬避障 + 势场斥力 + `6.5m` 滚动地平线截断 + 等弧长重采样，彻底规避陈旧地图误报不可达。
+- **MINCO $s=2$ 三次时空联合优化**（`src/minco_s2.cpp`、`include/robot_planner_mpc/lbfgs.hpp`）：$4M \times 4M$ 带状方程直接求解 + 伴随梯度 + 自带两循环 L-BFGS + 无量纲归一化动力学/避障惩罚，板端实测 A\*+MINCO 总耗时仅 **`21~40 ms`**。
+- **高阻尼误差态 LTV-MPC**（`src/mpc_controller.cpp`、`config/planner_mpc.yaml`）：
+  - 基于实测底盘滞后（`tau_v=0.55s, tau_w=0.32s`）调优为 20 步（`1.0s`）高相角裕度参数（`q_x=6, q_y=6, q_yaw=3.5, r_w=3.0, rd_w=14.0, w_max=0.55, alpha_max=0.90, mpc_tau_v=0.15, mpc_tau_w=0.05`）；
+  - 轨迹索引采用**单调空间最近点投影** `projectTimeOnTrajectory()` + `0.15s` 前瞻，替代墙钟索引；前馈后再经 `alpha_max * dt` 限幅 + 小偏差航向死区，消除边走边画龙（实测直道 `e_y ≈ 0.07~0.11m`, `e_yaw ≈ 2~3°`, QP `0.4ms`）；
+  - **到点不做终点 yaw 对齐**：到达 `<= 0.22m` 立即上报 `arrived`，多点巡逻直接无缝切入下一目标点，单点导航则在无新目标时平缓刹停。
+- **双触发 0.30m 脱困后退**（`include/robot_planner_mpc/recovery_manager.hpp`、`src/planner_mpc_node.cpp`）：
+  - 触发条件：① 实时激光通道受阻无解满 `2.2s`；② 发前进速度（`>= 0.08 m/s`）但连续 `3.0s` 内位移 `< 0.06m` 且转角 `< 11.5°`（物理卡死）。
+  - 执行：直线低速后退 `0.30m`（`-0.14 m/s`，带后方 ESDF 障碍检测与 `4.5s` 超时保护），退完立即刹停并重新 A\* + MINCO 绕行（同点最多 `2` 次，前行 `> 0.40m` 清零计数）。
+  - **2026-11-21 真机实测验证**：连续导航 **点1~点8 + 2 个地图选点（10/10 全部平滑到达）**，其中前往点 4 发生物理顶死后成功触发脱困直线后退 `0.31m` 并自动重规划绕过到达目标。
+- **零 Nav2 直通导航会话**：`localization_gate_node.py` 支持 `lifecycle_service == ""` 直通模式；`relocalization.launch.py` 精简为 3 个核心节点（`zhao_lio_node` + `localization_gate` + `planner_mpc_node`）。
+
+### 2.2 真机底盘速度/加速度/边走边转死区定量标定与闭环线性化
+- 新增定量标定脚本 `tools/calibrate_chassis_mapping.py`（支持 `--dry-run` 与带 `/scan` 防撞守卫的真机三段阶跃标定）。
+- **2026-11-21 真机实测结论**：
+  - 直线速度 `vx_gain = 1.01~1.06`，峰值实测加速度 `1.04 m/s²`，放宽 `robot_bridge` S 曲线保护（`vx_acc=1.80, vx_jerk=12.0`）后 `tau_v` 从 `0.643s` 降至 `0.554s`；
+  - 原地角速度校准表更新为 `u=[0.17, 0.20, 0.265, 0.50] → v=[0.39, 0.50, 0.74, 1.68]`，`wz_gain = 1.006`，`tau_w` 从 `0.410s` 降至 `0.315s`；
+  - 定位并根治了底盘核心硬件特性：**行进中（`vx ≠ 0`）MCU 在 `|u_w| < 0.193` 锁死不转向、`>= 0.198` 跳变到 `0.71 rad/s`**。通过在 `robot_bridge` 固化 `cmd_wz_u_moving_floor=0.185`、`cmd_wz_moving_pi_floor=0.150`、`cmd_wz_min_moving=0.09`、`kp=0.025, ki=0.25` 并在 `mid70_hardware.launch.py` / `mobile_gateway.launch.py` 默认开启 `cmd_wz_closed_loop:=true`，实测 `(±0.16, ±0.15/0.28/0.45/0.60)` 边走边转全区间实现线性对称跟踪（误差 `~2%~3%`）。
+
+### 2.3 手机网关、App 升级与巡逻遇人打招呼（LED + 语音）
+- **手机端与多设备同步（APK 构建号 `20261121_114134`）**：
+  - 新增 `3007 SET_INITIAL_POSE`：手机地图上直接拖箭头下发三维重定位人工初值（`map_store.estimate_map_z` 自动由 `keyframes.txt` 匹配高度 `z`）；
+  - 支持在地图上直接点击标点/设 Home，并在 `RELOCALIZING` 状态下允许摇杆微调与点位编辑；
+  - 新增 `data_synced` 事件与前端「同步」按钮，多台手机切换访问同一板端时地图/点位/路线自动同步。
+- **巡逻 3D 动态点云人脸识别 + LED + 语音打招呼 + 外部 AI/语音拍照系统对接接口**：
+  - `mobile_gateway.launch.py` 常驻拉起 `led_display/led_node`（已实测 BLE 连接 `7D:39:31:D9:32:FE`，待机显示蓝眼睛）；
+  - `nav_session.launch.py` 进入导航会话时同步拉起相机静态 TF、`camera_node` 与 `person_tracker`（内部闭环升级为 **3D 动态点云匹配** `person_locator/dynamic_cloud.py`：加载静态先验 `map.pcd` 构建膨胀 3D 体素表，扣除实时 `/processing/cloud_world` 静态背景后在相机视椎体内聚簇匹配动态行人，无 3D 流时自动回退 2D `/scan`）；
+  - `robot_remote/patrol_greeter.py` + `dispatcher.py` + `gateway_node.py`：巡逻发现人脸 → 走至人前 `1.5m` 刹停 → `/led/text` + USB 音箱播 `greet_zh.wav` → 进入 `waiting_external` 并广播 `interaction_ready` 事件，通过单端口 `:8765` WebSocket 命令码 `5001–5004` 及等价 HTTP `/api/v1/interaction/*`、`/api/v1/led` 与外部 AI/语音拍照模块握手，收到 `5002 INTERACTION_DONE`（或超时兜底）后恢复蓝眼睛并自动续跑巡逻；
+  - 完整通信协议文档见 `docs/gateway-protocol.md`，零依赖对方系统对接示例代码见 `examples/external_ai_photo_client.py`；
+  - `tools/sync_board_runtime.sh` 已同步 `person_locator` 并补齐 `env_mid70.sh` Python 路径与全量进程清理。
+
+### 2.4 兼容局部布局变化的 3D 重定位与局部更新 `map.pcd` / `map.pgm`
+- 保持 2026-11-20 既有成果：`zhao_lio_backend` 支持 35%–48% 局部布局变动重定位与人工初值失败自动回退全局 ScanContext；定位良好门控下每 `12s` 原子落盘更新 `map.pcd` 与 `map.pgm`，`planner_mpc_node` 与 `mobile_gateway` 自动热重载与推送手机。
+
+## 3. 下一步明确待办（Next Session Priorities）
+
+1. **P0 — 同步最新动态点云与外部交互接口上板并实测巡逻打招呼**：
+   - 执行 `bash tools/sync_board_runtime.sh sunrise@<板端IP>` 将本次提交的 3D 动态点云匹配、无终点 yaw 巡逻直连与 `5001–5004` 外部交互接口部署上板；
+   - 使用手机 **`4002 START_PATROL`（巡逻模式）** + `examples/external_ai_photo_client.py` 联调验证全流程。
+2. **P1 — 复核 640×480 相机内参与外参**：
+   - 当前板端 `~/max_robot/calib/camera_info.yaml` 中 `fx=1826.2, fy=1827.2` 在 640×480 分辨率下偏大（疑似旧 1280×720 标定残留），需在 640×480 下重标内参与 `camera_extrinsic.yaml` 以进一步提升远距离人脸匹配精度。
+
+## 4. 目录与关键文件速查
 
 ```text
-ros_ws/src/bringup/robot_bringup/launch/mid70_hardware.launch.py
-ros_ws/src/planning/robot_nav/launch/relocalization.launch.py
+ros_ws/src/bringup/robot_bringup/launch/mid70_hardware.launch.py           # 第 1 层：常驻硬件底座、静态 TF、/scan、陀螺闭环
+ros_ws/src/input/robot_bridge/src/{cmd_control.hpp,robot_bridge_node.cpp}  # 实测速度表 + 行进转向门槛前馈 + 陀螺 PI 闭环
+ros_ws/src/planning/robot_planner_mpc/                                     # 自研 C++17 A* + ESDF + MINCO s=2 + LTV-MPC + 0.30m 脱困
+  ├─ include/robot_planner_mpc/{grid_esdf_map,astar_planner,minco_s2,lbfgs,mpc_controller,recovery_manager}.hpp
+  ├─ src/{grid_esdf_map,astar_planner,minco_s2,mpc_controller,planner_mpc_node}.cpp
+  └─ config/planner_mpc.yaml                                               # 真机实测调优参数（含 0.30m 脱困配置）
+ros_ws/src/planning/robot_nav/launch/relocalization.launch.py              # 第 2 层：零 Nav2 三节点（zhao_lio + 直通闸门 + planner_mpc）
+ros_ws/src/planning/robot_nav/scripts/localization_gate_node.py            # 重定位安全闸门（支持直通无 Nav2 模式）
+ros_ws/src/remote/robot_remote/launch/mobile_gateway.launch.py             # 第 3 层（正式）：底座 + :8765 手机网关 + 常驻 led_node
+ros_ws/src/remote/robot_remote/launch/nav_session.launch.py                # 导航子会话：relocalization + camera_node + person_tracker
+ros_ws/src/remote/robot_remote/robot_remote/patrol_greeter.py              # 巡逻遇人靠近 + LED + USB 音箱打招呼状态机
+ros_ws/src/application/led_display/                                        # BLE LED 软屏节点（7D:39:31:D9:32:FE）
+ros_ws/src/processing/person_locator/                                      # 前置相机 + BPU YOLO26s + YuNet 人脸 + 跟踪
+ros_ws/src/application/web/voice/{greet_zh.wav,greet_en.wav,beep.wav}      # 离线预合成打招呼与提示语音
+tools/calibrate_chassis_mapping.py                                         # 真机底盘速度/加速度/滞后/边走边转死区标定脚本
+tools/sync_board_runtime.sh                                                # 一键同步源码/APK/配置、板端 Release 编译与 env_mid70.sh 生成
+docs/gateway-protocol.md                                                   # 完整 WebSocket + HTTP 通信协议与外部 AI/拍照对接手册
+examples/external_ai_photo_client.py                                       # 外部 AI + 语音拍照系统零依赖对接参考客户端
+docs/superpowers/specs/2026-11-21-astar-minco-mpc-design.md                # 自研 A* + MINCO + LTV-MPC 架构设计文档
+docs/superpowers/plans/2026-11-21-astar-minco-mpc.md                       # 7 步实施计划
 ```
 
-手机网关真机入口（与上方拆分入口互斥，切勿同时运行）：
+## 5. 地图目录规范
+
+板端每个地图包目录（`~/max_robot/maps/<map_name>/`）统一包含：
 
 ```text
-ros_ws/src/remote/robot_remote/launch/pure_control.launch.py    # 仅底盘串口遥控 + 手机网关（不启雷达/SLAM）
-ros_ws/src/remote/robot_remote/launch/mobile_gateway.launch.py  # 常驻硬件 + 手机网关（命令码互斥拉起建图/导航）
+map.yaml       # A* 静态软先验二维地图配置
+map.pgm        # 2D 占据栅格（仅软先验；定位良好时随环境局部原子更新，热重载并推送手机）
+map.pcd        # Zhao-LIO 3D 先验点云地图（优先作为 prior_map 加载，并随环境局部原子更新）
+keyframes.txt  # Zhao-LIO 关键帧位姿与 ScanContext 索引（兼作手机人工初值高度 z 估算源）
+clouds.bin     # Zhao-LIO 关键帧点云数据
+points.json    # 手机端/CLI 标定的命名点位、Home 返航点与巡逻路线
 ```
 
-先启动硬件 launch，再启动重定位 launch。不要启动旧的 `real_navigation.launch.py`，也不要手动同时启动 `mid70.launch.py`、`processing.launch.py`、`nav2.launch.py`，否则可能重复打开雷达/串口或重复发布速度。
+注意：传给 `relocalization.launch.py` 的 `backend_map_path` 必须真实存在且直接包含上述文件，不要误加不存在的 `/lio` 子目录。
 
-## 地图约定
+## 6. 本机测试、板端同步与常用命令
 
-先验地图必须来自 bag 工具链，而不是手工新建的空白地图：
+> **环境注意**：本机装有 Miniconda（Python 3.14），在本机运行 ROS 2 Humble、`colcon`、`ctest` 或 `pytest` 时务必使用 `env -i HOME="$HOME" USER="$USER" PATH="/usr/bin:/bin"` 剥离 Conda 环境。
 
-```text
-bag → Zhao-LIO/点云处理 → 3D 地图包 + 2D PGM
-```
-
-板端同一地图目录至少包含：
-
-```text
-map.yaml       # Nav2 全局规划
-map.pgm        # map.yaml 引用的 2D 栅格
-keyframes.txt  # Zhao-LIO 后端关键帧
-clouds.bin     # Zhao-LIO 后端关键帧点云
-map.pcd        # Zhao-LIO 3D 先验地图
-```
-
-`map.yaml/map.pgm` 只用于 Nav2 规划，不参与定位；`keyframes.txt/clouds.bin/map.pcd` 只给 Zhao-LIO 3D 重定位使用。二维地图必须有可通行空间，不能只包含占用点和未知区域。
-
-## 板端启动
-
-目标板：`sunrise@192.168.10.42`，ROS domain：`186`。
-
-使用已标定外参时，板端两个终端分别执行：
+### 6.1 本机回归测试（当前 7 项 C++ GTest + 58 项 Python Pytest 全绿）
 
 ```bash
-# 终端 1：硬件，保持急停
-source /opt/ros/humble/setup.bash
-source ~/max_robot/ros_ws/install_mid70/setup.bash
-export AMENT_PREFIX_PATH="$HOME/max_robot/ros_ws/install_cross9:$HOME/max_robot/ros_ws/install_cross8:${AMENT_PREFIX_PATH:-}"
-export CMAKE_PREFIX_PATH="$HOME/max_robot/ros_ws/install_cross9:$HOME/max_robot/ros_ws/install_cross8:${CMAKE_PREFIX_PATH:-}"
-export LD_LIBRARY_PATH="$HOME/max_robot/ros_ws/install_cross8/lib:$HOME/max_robot/ros_ws/install_cross9/lib:${LD_LIBRARY_PATH:-}"
-export ROS_DOMAIN_ID=186
-export ROS_LOCALHOST_ONLY=0
-
-ros2 launch robot_bringup mid70_hardware.launch.py \
-  driver_config:=~/max_robot/config/mid70.runtime.json
-```
-
-```bash
-# 终端 2：重定位/导航，不重复启动硬件
-source /opt/ros/humble/setup.bash
-source ~/max_robot/ros_ws/install_mid70/setup.bash
-export AMENT_PREFIX_PATH="$HOME/max_robot/ros_ws/install_cross9:$HOME/max_robot/ros_ws/install_cross8:${AMENT_PREFIX_PATH:-}"
-export CMAKE_PREFIX_PATH="$HOME/max_robot/ros_ws/install_cross9:$HOME/max_robot/ros_ws/install_cross8:${CMAKE_PREFIX_PATH:-}"
-export LD_LIBRARY_PATH="$HOME/max_robot/ros_ws/install_cross8/lib:$HOME/max_robot/ros_ws/install_cross9/lib:${LD_LIBRARY_PATH:-}"
-export ROS_DOMAIN_ID=186
-export ROS_LOCALHOST_ONLY=0
-
-ros2 launch robot_nav relocalization.launch.py \
-  map:=~/max_robot/maps/bag_mid70_20261116_195353/map.yaml \
-  backend_map_path:=~/max_robot/maps/bag_mid70_20261116_195353 \
-  calibration_file:=~/max_robot/config/extrinsics_valid.yaml \
-  processing_config:=~/max_robot/ros_ws/install_mid70/share/robot_bringup/config/zhao_lio.yaml \
-  backend_config:=~/max_robot/ros_ws/install_cross9/share/zhao_lio_ros2/config/backend.yaml
-```
-
-雷达配置必须只启用一个真实 MID-70 `broadcast_code`，不能使用 `REPLACE_WITH_MID70_CODE`。启动后另开终端持续发布急停：
-
-```bash
-ros2 topic pub --rate 5 /robot/estop std_msgs/msg/Bool "{data: true}"
-```
-
-仅做静态重定位日志测试、且尚未完成实车外参确认时，才允许：
-
-```bash
-ALLOW_CANDIDATE_EXTRINSICS=1 ~/max_robot/test_relocat.sh
-```
-
-候选外参阶段必须保持急停，不发布 goal，不让底盘运动。
-
-## 本地无头可视化
-
-板端不启动 RViz2；本机使用相同 domain：
-
-```bash
-source /opt/ros/humble/setup.bash
-source /home/lsy/cs_project/robot/ros_ws/install/setup.bash
-export ROS_DOMAIN_ID=186
-export ROS_LOCALHOST_ONLY=0
-
-rviz2 -d /home/lsy/cs_project/robot/ros_ws/src/planning/robot_nav/config/nav2_live_map.rviz
-```
-
-RViz 中使用 `2D Pose Estimate` 发布 `/initialpose` 辅助匹配；使用 `2D Goal Pose` 发布 `/goal_pose`。不要调用 Nav2 `NavigateToPose`。
-
-先观察重定位：
-
-```bash
-ros2 topic echo /zhao_lio/backend/state
-ros2 topic echo /localization_gate/status
-ros2 topic echo /processing/odometry
-```
-
-只有持续看到 `state=NORMAL`、`localized=true`、`nav_ready=true`，并完成现场安全检查后，才使用 RViz `2D Goal Pose`。目标点发布到 `/goal_pose`，不要同时调用 Nav2 `NavigateToPose`。
-
-## 安全和未完成项
-
-- 尚未完成板端真实运动闭环验收；不能把本机编译、launch 解析或静态重定位日志当作实车导航通过。
-- 首次运动只使用已标定外参、空旷区域、低速、近距离目标和现场急停；先验证停车，再验证绕障。
-- `/scan` 断流超过约 `0.5 s` 时，`robot_control` 输出零速；定位状态丢失时，`localization_gate` 输出零速并暂停 Nav2。
-- 自定义控制器默认开启：`enable_custom_control=true`。关闭时只保留 Nav2 规划栈，不应直接作为底盘控制验收入口。
-- 当前局部避障是 `/scan` 二维投影，不是完整 3D voxel；低矮障碍、高度阈值和雷达自体回波仍需现场核验。
-- `robot_bridge` 仍保留底层安全平滑和速度映射；本轮只关闭重复的线速度自适应和角速度 PI，不代表底盘控制完全移除。
-
-## 当前验证和构建
-
-2026-11-20 真机运行状态：
-
-```text
-硬件 launch：已启动，MID-70、robot_bridge、robot_input 正常出日志
-重定位 launch：已启动，Zhao-LIO、Nav2、安全闸门、局部控制器正常出日志
-LIO：/processing/odometry 约 10 Hz
-后端：INITIALIZING untrusted（等待默认匹配或 RViz 初始位姿）
-闸门：localized=false、nav_ready=false、持续零速
-急停：/robot/estop=true
-RViz2：本机已启动，配置为 map 固定坐标系
-```
-
-板端当前日志会话：硬件 launch、重定位 launch、急停 publisher；不要再启动旧的 `real_navigation.launch.py`。
-
-本轮验证命令：
-
-```bash
-python3 -m py_compile \
-  ros_ws/src/planning/control/robot_control/local_path_controller.py \
-  ros_ws/src/planning/robot_nav/scripts/compute_path_to_goal.py \
-  ros_ws/src/planning/robot_nav/scripts/localization_gate_node.py \
-  ros_ws/src/planning/robot_nav/launch/real_navigation.launch.py
-git diff --check
-```
-
-本机后端编译已验证：
-
-```bash
-export ROS_LOG_DIR=/tmp/robot_control_ros_log_verify
-source /opt/ros/humble/setup.bash
-source ros_ws/install/setup.bash
-ros2 launch robot_nav relocalization.launch.py --show-args
-```
-
-标准 RDK X5 构建优先使用 `tools/rdk_cross_build.sh`；不要混用旧 `ros_ws/build`、`ros_ws/install` 和板端 `install_mid70`。交叉构建完成后再把 ARM64 overlay 部署到板端，不能直接把本机 x86 二进制复制到 ARM 板端（纯 Python 包 `robot_remote` 可直接在板端 `colcon build --merge-install --packages-select robot_remote` 安装到 `install_mid70`）。
-
-## 手机任务分拣网关与 Max_robot App（2026-11-20 进度与接续指南）
-
-### 1. 架构与命令码速查
-- **单端口双协议**：`mobile_gateway` 监听 `0.0.0.0:8765`（纯标准库 `ws_transport.py`，无第三方 `websockets` 版本兼容问题）：
-  - `ws://<IP>:8765`：手机端实时控制、状态（`4 Hz`）、压缩栅格地图（`zlib_u8_b64`，建图期每 `3 s`）与任务事件推送。
-  - `http://<IP>:8765/app/version` & `http://<IP>:8765/app/Max_robot.apk`：手机端局域网一键检测并下载自更新 APK。
-- **命令码分拣表（`protocol.py` ↔ `mobile_app/lib/models/protocol.dart`，由 `test_flutter_contract_sync.py` 自动锁死一致性）**：
-  - `100 TELEOP_VEL`：双圆盘摇杆混控速度 `{vx, wz}`（左手前后控制 `Vx`，右手左右控制转向 `Wz`；`300 ms` 超时或断连自动发零速）。
-  - `1001 START_MAPPING` / `1002 RECORD_POINT` / `1003 SET_HOME` / `1004 SAVE_MAP` / `1005 CANCEL_MAPPING` / `1006 DELETE_DRAFT_POINT`：在线建图、录点（支持当前车体位姿或长按地图任意坐标）、设返航点、原子保存 3D+2D 地图包到 `~/max_robot/maps/<map_name>/`。
-  - `2001 START_NAV`：加载指定先验地图并拉起 `nav_session.launch.py`，进入 `RELOCALIZING` 等待 `/zhao_lio/backend/state` 变为可信 `NORMAL` 后自动切入 `NAV_READY`。
-  - `3000`–`3006`：手机抽屉在线查询/删除地图、增删改点位与返航点、增删巡逻路线。
-  - `4001 GOTO_POINT` / `4002 START_PATROL`（`loop=false/true` 单次或循环巡逻）/ `4003 PAUSE_PATROL` / `4004 RESUME_PATROL` / `4005 STOP_TASK` / `4006 RETURN_HOME`（手动一键返航）。
-  - `9001 ESTOP_ON` / `9002 ESTOP_OFF`：软件急停与解除。
-- **与自定义局部控制器的边界说明**：
-  - `mobile_gateway` 的导航会话（`nav_session.launch.py`）当前通过 `nav2.launch.py`（开启 `safety_gate:=true`）+ Nav2 `NavigateToPose` Action 执行单点/巡逻/返航。
-  - 若后续希望手机巡逻也统一走 `robot_control`（`/goal_pose` → `compute_path_to_goal` → 三阶 Catmull-Rom `local_path_controller`），只需将 `ros_adapter.py` 中的 `send_nav_goal` 改为发布 `/goal_pose` 并基于位姿距离判定到点即可。**切勿将 `mobile_gateway.launch.py` / `pure_control.launch.py` 与 `mid70_hardware.launch.py` / `relocalization.launch.py` 同时启动**，否则会抢占底盘串口或雷达端口。
-
-### 2. 本机无硬件联调（`--mock`）与 APK 打包/OTA 更新
-> 注意：本机装有 Miniconda（Python 3.14），编译和运行 ROS 2 Humble 包必须使用系统 `/usr/bin/python3`（Python 3.10）并剥离 Conda `PATH`。
-
-```bash
-# 1) 本机编译 robot_remote 并运行全量测试（50 项 pytest + 5 项 flutter test）
 env -i HOME="$HOME" USER="$USER" PATH="/usr/bin:/bin" bash -c '
+  set -e
   source /opt/ros/humble/setup.bash
   cd /home/lsy/cs_project/robot/ros_ws
-  colcon build --build-base build_mid70 --install-base install_mid70 --merge-install --packages-select robot_remote
-  source install_mid70/setup.bash
-  /usr/bin/python3 -m pytest src/remote/robot_remote/test src/planning/robot_nav/test/test_localization_gate.py -q
+  ctest --test-dir build/robot_bridge --output-on-failure
+  ctest --test-dir build/robot_planner_mpc --output-on-failure
+  PYTHONPATH="/home/lsy/cs_project/robot/ros_ws/src/remote/robot_remote:${PYTHONPATH:-}" \
+    /usr/bin/python3 -m pytest -q --ignore=src/remote/robot_remote/test/test_ros_remote.py \
+      src/planning/robot_nav/test/test_localization_gate.py \
+      src/bringup/robot_bringup/test/test_launch_guards.py \
+      src/remote/robot_remote/test
+  /usr/bin/python3 /home/lsy/cs_project/robot/tools/calibrate_chassis_mapping.py --dry-run
 '
-
-# 2) 本机启动无硬件仿真网关（带实时连接/指令/摇杆/地图推送日志 + 同端口 OTA 服务）
-env -i HOME="$HOME" USER="$USER" PATH="/usr/bin:/bin" bash -c '
-  source /opt/ros/humble/setup.bash
-  source /home/lsy/cs_project/robot/ros_ws/install_mid70/setup.bash
-  ros2 run robot_remote mobile_gateway --mock --apk-path /home/lsy/cs_project/robot/Max_robot.apk
-'
-
-# 3) 修改 Flutter 源码后一键重编 APK（产物输出至 /home/lsy/cs_project/robot/Max_robot.apk）
-bash /home/lsy/cs_project/robot/tools/build_apk.sh
-# 手机已在局域网安装过首版 Max_robot.apk 后，无需重传微信/数据线：在 App 顶栏点蓝色系统更新图标即可一键 OTA 覆盖升级。
 ```
 
-### 3. RDK X5 板端当前同步状态与下次启动步骤
-- **板端地址**：有线 `sunrise@192.168.10.42`（WiFi 局域网 IP 为 `10.178.114.227`，手机连同一 WiFi 时填 `10.178.114.227:8765`；电脑与板端同网段时也可填 `192.168.10.42:8765`）。
-- **当前板端状态（截至 2026-11-20 暂停点）**：
-  1. 已通过 `rsync` 将最新 `ros_ws/src/remote/robot_remote/`、`ros_ws/src/planning/robot_nav/scripts/localization_gate_node.py` 以及 `Max_robot.apk`（含 `Max_robot.apk.version`，构建号 `20261120_002406`）同步至板端 `~/max_robot/`。
-  2. **尚未在板端执行 `colcon build`**，板端原有 `pts/0..2` 会话（`mid70_hardware.launch.py`、`relocalization.launch.py`、`5 Hz /robot/estop` publisher）仍未停机改动。
-- **下次在板端编译并启动「纯底盘遥控」测试步骤**：
-  ```bash
-  ssh sunrise@192.168.10.42
+### 6.2 一键同步上板与干净重启（板端当前无线 IP `192.168.1.130`，有线默认 `192.168.10.42`）
 
-  # Step 1: 停掉板端现有串口/导航会话与 5Hz 急停发布，清理 FastDDS 共享内存锁
-  pkill -INT -f "ros2 launch" || true
-  pkill -INT -f "ros2 topic pub.*estop" || true
-  sleep 2
-  rm -f /dev/shm/fastrtps_* /dev/shm/sem.fastrtps_* 2>/dev/null || true
+```bash
+# 同步代码并板端 Release 编译 install_runtime（自动清理全部子进程与 FastDDS /dev/shm）
+bash /home/lsy/cs_project/robot/tools/sync_board_runtime.sh sunrise@192.168.1.130
 
-  # Step 2: 编译安装 robot_remote（纯 Python 包，直接 merge-install 进 install_mid70）并同步修复后的 localization_gate_node.py
-  source /opt/ros/humble/setup.bash
-  cd ~/max_robot/ros_ws
-  colcon build --build-base build_mid70 --install-base install_mid70 --merge-install --packages-select robot_remote
-  cp ~/max_robot/ros_ws/src/planning/robot_nav/scripts/localization_gate_node.py \
-     ~/max_robot/ros_ws/install_mid70/lib/robot_nav/localization_gate_node.py
+# 板端后台拉起第 1 层底座 + 第 3 层手机网关 + 常驻 LED
+ssh sunrise@192.168.1.130 'bash -s' <<'EOF'
+rm -f /tmp/mobile_gateway.log
+nohup bash -c '
+  source ~/max_robot/env_mid70.sh
+  exec ros2 launch robot_remote mobile_gateway.launch.py \
+    start_lidar:=true start_bridge:=true confirm_chassis_io:=true
+' > /tmp/mobile_gateway.log 2>&1 < /dev/null &
+EOF
+```
 
-  # Step 3A: 启动纯底盘遥控（仅串口底盘桥 + 手机网关，不启雷达/SLAM）
-  source /opt/ros/humble/setup.bash
-  source ~/max_robot/ros_ws/install_mid70/setup.bash
-  export ROS_DOMAIN_ID=186
-  export ROS_LOCALHOST_ONLY=0
-  ros2 launch robot_remote pure_control.launch.py
-  ```
-  - **实车遥控前现场检查**：确认车体物理急停旋钮已释放，且实体航模遥控器拨杆处于允许上位机串口控制档位（否则 MCU 会忽略串口速度帧）；手机连入同一 WiFi 后在 `Max_robot` App 输入 `10.178.114.227` 端口 `8765` 连接，先低速轻推左盘（前后）与右盘（转向），松手确认 `300 ms` 内平稳归零停车。
-  - **Step 3B（后续切换完整激光建图 + 录点 + 导航巡逻总入口时）**：停掉 `pure_control.launch.py`，加载 `install_cross9`/`install_cross8` 环境变量（同上文「板端启动」），执行：
-    ```bash
-    ros2 launch robot_remote mobile_gateway.launch.py \
-      driver_config:=~/max_robot/config/mid70.runtime.json \
-      calibration_file:=~/max_robot/config/extrinsics_valid.yaml
-    ```
+> **运维坑提醒**：运行期间若需临时停止某个单独 ROS 节点（如调试 `zhao_lio_node`），务必使用 `SIGINT`（`pkill -INT`）优雅退出，**切忌在其它 ROS 节点仍运行时对单个节点用 `SIGKILL`**，否则 FastDDS SHM 端口信号量残留会导致 `/scan` 帧率骤降；全栈重启则统一清进程后删除 `/dev/shm/fastrtps*`。
 
-## 后续工作顺序
+## 7. Git 与运维收尾注意
 
-1. 在 RDK X5 板端按上节步骤编译 `robot_remote`，先启动 `pure_control.launch.py` 完成手机横屏双圆盘真机纯底盘前后/转向、松手零速看门狗、急停与局域网 OTA 升级验证。
-2. 固化板端 `install_cross8`/`install_cross9` overlay 的部署脚本，避免每次手工覆盖 Python 安装文件。
-3. 使用真实外参和真实广播码：
-   - 验证局部控制器时，按拆分入口先起 `mid70_hardware.launch.py` 再起 `relocalization.launch.py`，在 RViz 检查 `/map`、TF、`/scan`、`/planning/global_path`、`/planning/local_path` 与局部栅格，做低速近距离单点闭环验收；
-   - 验证手机全流程任务时，启动 `mobile_gateway.launch.py`，在手机端验证在线建图（3s 栅格推流）→ 录点/设返航点 → 原子保存 3D+2D 地图 → 切换导航重定位解锁 → 单点/巡逻/暂停继续/一键返航闭环。
-4. 视现场导航效果决定是否将 `mobile_gateway` 的目标下发从 Nav2 `NavigateToPose` 统一对接到 `robot_control` 局部控制器。
-
-## Git 收尾注意
-
-- 提交源码、配置、启动文件和文档；不要提交 `build_*`、`install_*`、`log_*`、`.android_flutter_sdk/`、`Max_robot.apk*`、回放包或 RViz 临时文件（`.gitignore` 已配置忽略）。
-- `ros_ws/src/3rdparty/spdlog`、`libpointmatcher`、`pangolin` 属于外部依赖/嵌套仓库，不要把内部历史误提交为普通源码。
-- 提交前使用 `git status --short` 审核范围；不要对整个工作区执行无选择的 `git add -A`、`reset` 或清理。
+- 未经明确要求不要执行 `git commit` 或 `git push`。
+- 提交源码、配置、启动脚本和文档时，切勿暂存 `build_*`、`install_*`、`log_*`、`.android_flutter_sdk/`、`Max_robot.apk*` 以及嵌套第三方目录（`ros_ws/src/3rdparty/spdlog`、`libpointmatcher`、`pangolin`）。
+- 板端若从有线（`192.168.10.42`）切换至无线热点导致 IP 变更，直接在板端或手机热点管理页查看新 IP 后传入 `sync_board_runtime.sh sunrise@<新IP>` 即可，不要对局域网执行全网段端口扫描。
 
 ## 历史实验记录
 

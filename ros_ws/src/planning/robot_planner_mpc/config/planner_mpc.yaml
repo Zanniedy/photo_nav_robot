@@ -1,0 +1,79 @@
+planner_mpc_node:
+  ros__parameters:
+    global_frame: map
+    base_frame: base_footprint
+    goal_topic: /goal_pose
+    cancel_topic: /planning/cancel
+    scan_topic: /scan
+    odom_topic: /processing/odometry
+    cmd_topic: /localization_gate/input_cmd_vel
+    global_path_topic: /planning/global_path
+    local_path_topic: /planning/local_path
+    local_costmap_topic: /planning/local_costmap
+    status_topic: /planning/goal_status
+    debug_topic: /planning/mpc_debug
+    map_yaml_path: ""
+
+    control_rate: 20.0
+    scan_timeout: 0.6
+    goal_tolerance: 0.22
+    blocked_timeout: 14.0
+    tight_detour_delay: 1.5
+
+    # 局部实时 ESDF
+    local_esdf_half_size: 4.0
+    local_esdf_resolution: 0.05
+
+    # 前端 A*（静态图软代价，局部 ESDF 硬避障）
+    search_resolution: 0.10
+    robot_radius: 0.26
+    hard_margin: 0.08
+    tight_margin: 0.02
+    safe_distance: 0.52
+    static_obstacle_penalty: 15.0
+    esdf_proximity_weight: 6.0
+    local_horizon_m: 6.5
+    segment_length_m: 0.65
+    max_segments: 12
+
+    # MINCO s=2 三次时空轨迹优化（基于 2026-11-21 真机实测防甩头调优）
+    v_max: 0.28
+    a_max: 0.50
+    a_dec: 0.65
+    w_max: 0.55
+    alpha_max: 0.90
+    minco_safe_dist: 0.42
+    minco_rho_time: 0.20
+    minco_w_obs: 1500.0
+    minco_w_vel: 2000.0
+    minco_w_acc: 1500.0
+    minco_w_omega: 1200.0
+    minco_max_iters: 80
+
+    # 误差态 LTV-MPC（针对实车 tau_v=0.55s, tau_w=0.32s 的高阻尼、高相角裕度参数，杜绝边走边来回摆）
+    mpc_horizon: 20
+    mpc_dt: 0.05
+    mpc_q_x: 6.0
+    mpc_q_y: 6.0
+    mpc_q_yaw: 3.5
+    mpc_r_v: 1.5
+    mpc_r_w: 3.0
+    mpc_rd_v: 5.0
+    mpc_rd_w: 14.0
+    mpc_tau_v: 0.15
+    mpc_tau_w: 0.05
+
+    # 正后方起步防摆动掉头（>115°才原地转，<75°即切入同步 MINCO+MPC 弧线追踪）
+    turnaround_enter_rad: 2.00
+    turnaround_exit_rad: 1.31
+    turnaround_wz: 0.46
+
+    # 脱困后退机制（规划持续受阻或物理卡死无进展时自动直线后退 0.30m 再重规划）
+    backup_distance: 0.30
+    backup_speed: 0.14
+    backup_timeout: 4.5
+    backup_trigger_delay: 2.2
+    stall_timeout: 3.0
+    stall_min_progress_m: 0.06
+    backup_max_attempts: 2
+    backup_cooldown: 4.0

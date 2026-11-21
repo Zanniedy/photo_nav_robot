@@ -5,8 +5,15 @@ import '../../state/robot_controller.dart';
 
 class NavigationPanel extends StatefulWidget {
   final RobotController controller;
+  final VoidCallback? onRequestInitialPose;
+  final VoidCallback? onRequestMarkPoint;
 
-  const NavigationPanel({super.key, required this.controller});
+  const NavigationPanel({
+    super.key,
+    required this.controller,
+    this.onRequestInitialPose,
+    this.onRequestMarkPoint,
+  });
 
   @override
   State<NavigationPanel> createState() => _NavigationPanelState();
@@ -196,16 +203,35 @@ class _NavigationPanelState extends State<NavigationPanel> {
               ),
             ),
             IconButton(
-              tooltip: '刷新地图列表',
-              onPressed: controller.connected ? controller.refreshMaps : null,
-              icon: const Icon(Icons.refresh, size: 18),
+              tooltip: '从车端同步地图与标点数据',
+              onPressed: controller.connected ? controller.syncAllData : null,
+              icon: const Icon(Icons.sync, size: 18, color: Colors.cyanAccent),
             ),
           ],
         ),
         const Divider(height: 16),
-        Text(
-          '本地已存地图 (${maps.length})',
-          style: const TextStyle(fontSize: 12, color: Colors.white70),
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '车端同步地图 (${maps.length})',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Colors.white70,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const Text(
+                    '存放在机器人端，多设备连接自动同步',
+                    style: TextStyle(fontSize: 10, color: Colors.white38),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
         const SizedBox(height: 6),
         Expanded(
@@ -258,6 +284,20 @@ class _NavigationPanelState extends State<NavigationPanel> {
                           ),
                           IconButton(
                             visualDensity: VisualDensity.compact,
+                            tooltip: '载入画布并直接点选标点',
+                            onPressed: () async {
+                              await controller.previewMap(m.mapName);
+                              widget.onRequestMarkPoint?.call();
+                            },
+                            icon: const Icon(
+                              Icons.edit_location_alt,
+                              size: 16,
+                              color: Colors.cyanAccent,
+                            ),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            tooltip: '删除地图',
                             onPressed: () => controller.deleteMap(m.mapName),
                             icon: const Icon(Icons.delete_outline, size: 16),
                           ),
@@ -283,10 +323,11 @@ class _NavigationPanelState extends State<NavigationPanel> {
 
   Widget _buildPointsList(String st, List<WayPoint> points) {
     final canGoto = st == SysState.navReady || st == SysState.patrolPaused;
+    final canEdit = st == SysState.relocalizing || canGoto;
     if (points.isEmpty) {
       return const Center(
         child: Text(
-          '暂无点位\n点上方「录点」或长按左侧地图任意处标点',
+          '暂无点位\n点「地图标点」直接点选地图，或点「录点」记录当前位置',
           textAlign: TextAlign.center,
           style: TextStyle(fontSize: 11, color: Colors.white38),
         ),
@@ -306,7 +347,7 @@ class _NavigationPanelState extends State<NavigationPanel> {
           child: Row(
             children: [
               GestureDetector(
-                onTap: canGoto
+                onTap: canEdit
                     ? () => controller.setHomePoint(pointId: p.id)
                     : null,
                 child: Icon(
@@ -324,7 +365,7 @@ class _NavigationPanelState extends State<NavigationPanel> {
                   style: const TextStyle(fontSize: 12),
                 ),
               ),
-              if (canGoto)
+              if (canEdit)
                 IconButton(
                   visualDensity: VisualDensity.compact,
                   tooltip: '删除点位',
@@ -353,9 +394,11 @@ class _NavigationPanelState extends State<NavigationPanel> {
     List<PatrolRoute> routes,
     List<WayPoint> points,
   ) {
+    final canCreateRoute =
+        st == SysState.navReady || st == SysState.relocalizing || st == SysState.patrolPaused;
     return ListView(
       children: [
-        if (st == SysState.navReady)
+        if (canCreateRoute)
           Padding(
             padding: const EdgeInsets.only(bottom: 6),
             child: Row(
@@ -367,7 +410,7 @@ class _NavigationPanelState extends State<NavigationPanel> {
                     label: const Text('新建路线', style: TextStyle(fontSize: 12)),
                   ),
                 ),
-                if (points.isNotEmpty) ...[
+                if (st == SysState.navReady && points.isNotEmpty) ...[
                   const SizedBox(width: 6),
                   Expanded(
                     child: FilledButton.tonalIcon(
@@ -449,15 +492,15 @@ class _NavigationPanelState extends State<NavigationPanel> {
                       color: const Color(0xFF2D2612),
                       borderRadius: BorderRadius.circular(8),
                     ),
-                    child: const Row(
+                    child: Row(
                       children: [
-                        SizedBox(
+                        const SizedBox(
                           width: 14,
                           height: 14,
                           child: CircularProgressIndicator(strokeWidth: 2),
                         ),
-                        SizedBox(width: 8),
-                        Expanded(
+                        const SizedBox(width: 8),
+                        const Expanded(
                           child: Text(
                             '等待 3D 重定位通过...',
                             style: TextStyle(
@@ -466,6 +509,22 @@ class _NavigationPanelState extends State<NavigationPanel> {
                             ),
                           ),
                         ),
+                        if (widget.onRequestInitialPose != null)
+                          TextButton(
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(horizontal: 6),
+                            ),
+                            onPressed: widget.onRequestInitialPose,
+                            child: const Text(
+                              '手动设初值',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: Colors.amberAccent,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ),
@@ -518,6 +577,17 @@ class _NavigationPanelState extends State<NavigationPanel> {
                         onPressed: controller.stopTask,
                         icon: const Icon(Icons.stop, size: 15),
                         label: const Text('停止'),
+                      ),
+                    if (controller.canMarkPointsOnMap &&
+                        widget.onRequestMarkPoint != null)
+                      OutlinedButton.icon(
+                        onPressed: widget.onRequestMarkPoint,
+                        icon: const Icon(
+                          Icons.edit_location_alt,
+                          size: 15,
+                          color: Colors.cyanAccent,
+                        ),
+                        label: const Text('地图标点'),
                       ),
                     if (st == SysState.navReady || st == SysState.patrolPaused) ...[
                       OutlinedButton.icon(

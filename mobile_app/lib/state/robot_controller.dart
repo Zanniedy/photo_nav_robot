@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -11,12 +12,17 @@ import '../services/ota_updater.dart';
 class RobotController extends ChangeNotifier {
   final double maxVx;
   final double maxWz;
+  final double fineMaxVx;
+  final double fineMaxWz;
+  final double fineMovingMaxWz;
+  final double movingMaxWz;
   late final GatewayClient _client;
 
   String _hostIp = '192.168.10.42';
   int _port = 8765;
   bool _connected = false;
   bool _manualTeleopOverlay = true;
+  bool _fineControlMode = true;
   bool _disposed = false;
 
   RobotStatus _status = const RobotStatus();
@@ -24,15 +30,22 @@ class RobotController extends ChangeNotifier {
   ui.Image? _mapImage;
   List<MapSummary> _savedMaps = const [];
   OtaVersionInfo? _otaInfo;
+  Pose2D? _lastInitialPose;
   String? _lastToast;
 
   Timer? _teleopTimer;
+  double _rawThrottle = 0.0;
+  double _rawSteer = 0.0;
   double _joyVx = 0.0;
   double _joyWz = 0.0;
 
   RobotController({
-    this.maxVx = 0.35,
-    this.maxWz = 0.80,
+    this.maxVx = 0.28,
+    this.maxWz = 0.45,
+    this.fineMaxVx = 0.18,
+    this.fineMaxWz = 0.26,
+    this.fineMovingMaxWz = 0.64,
+    this.movingMaxWz = 0.80,
     SocketConnector? connector,
     bool decodeImages = true,
   })  : _decodeImages = decodeImages,
@@ -58,8 +71,44 @@ class RobotController extends ChangeNotifier {
   ui.Image? get mapImage => _mapImage;
   List<MapSummary> get savedMaps => _savedMaps;
   OtaVersionInfo? get otaInfo => _otaInfo;
+  Pose2D? get lastInitialPose => _lastInitialPose;
 
   bool get manualTeleopOverlay => _manualTeleopOverlay;
+  bool get fineControlMode => _fineControlMode;
+
+  bool get canSetInitialPose {
+    final s = _status.state;
+    return _connected &&
+        !_status.estopped &&
+        (s == SysState.relocalizing ||
+            s == SysState.navReady ||
+            s == SysState.patrolPaused);
+  }
+
+  /// 当前可直接在地图上选点标点/管理点位的目标地图（建图时为草稿，其余为活动或正在预览的车端地图）
+  String? get editableMapName {
+    if (_status.state == SysState.mapping) return null;
+    final active = _status.mapName;
+    if (active != null && active.isNotEmpty) return active;
+    final preview = _mapData?.mapName;
+    if (preview != null && preview.isNotEmpty && preview != '_live_mapping') {
+      return preview;
+    }
+    return null;
+  }
+
+  bool get canMarkPointsOnMap {
+    if (!_connected || _status.estopped) return false;
+    final s = _status.state;
+    if (s == SysState.mapping) return _mapData != null;
+    if (s == SysState.idle ||
+        s == SysState.relocalizing ||
+        s == SysState.navReady ||
+        s == SysState.patrolPaused) {
+      return editableMapName != null && _mapData != null;
+    }
+    return false;
+  }
 
   bool get canTeleop {
     final s = _status.state;
@@ -67,6 +116,7 @@ class RobotController extends ChangeNotifier {
         !_status.estopped &&
         (s == SysState.idle ||
             s == SysState.mapping ||
+            s == SysState.relocalizing ||
             s == SysState.navReady ||
             s == SysState.patrolPaused);
   }
@@ -95,6 +145,15 @@ class RobotController extends ChangeNotifier {
     _manualTeleopOverlay = !_manualTeleopOverlay;
     if (!_manualTeleopOverlay) {
       stopJoystick();
+    }
+    _safeNotify();
+  }
+
+  void toggleFineControl() {
+    _fineControlMode = !_fineControlMode;
+    if (_rawThrottle != 0.0 || _rawSteer != 0.0) {
+      _recomputeTeleopFromRaw();
+      _syncTeleopLoop();
     }
     _safeNotify();
   }
@@ -141,8 +200,21 @@ class RobotController extends ChangeNotifier {
     if (!canTeleop && _teleopTimer != null) {
       _stopJoystickTimerOnly();
     }
+    if (next.localized || next.state == SysState.idle) {
+      _lastInitialPose = null;
+    }
     if (prevState != next.state && next.state == SysState.idle) {
       refreshMaps();
+    }
+    // 多设备接入同步：新设备连上正在建图/重定位/导航中的机器人时，自动拉取当前车端地图与标点数据
+    if (_connected) {
+      if (next.mapName != null &&
+          next.mapName!.isNotEmpty &&
+          _mapData?.mapName != next.mapName) {
+        refreshCurrentMapData(mapName: next.mapName);
+      } else if (next.state == SysState.mapping && _mapData == null) {
+        refreshCurrentMapData();
+      }
     }
     _safeNotify();
   }
@@ -184,10 +256,62 @@ class RobotController extends ChangeNotifier {
       case 'process_crashed':
         _pushToast('子进程异常退出 (${payload['group']})，已回退空闲态');
         break;
+      case 'data_synced':
+        refreshMaps();
+        final changedMap = payload['map_name'] as String?;
+        final curMap = _status.mapName ?? _mapData?.mapName;
+        if (changedMap != null && changedMap.isNotEmpty) {
+          if (changedMap == '_live_mapping' && _status.state == SysState.mapping) {
+            refreshCurrentMapData();
+          } else if (changedMap == curMap) {
+            if (payload['reason'] == 'delete_map') {
+              _mapData = null;
+              _mapImage?.dispose();
+              _mapImage = null;
+              _safeNotify();
+            } else {
+              refreshCurrentMapData(mapName: changedMap);
+            }
+          }
+        }
+        break;
     }
   }
 
-  // ── 15Hz 双摇杆独立混控通道（左手油门前后 Vx + 右手方向转向 Wz）──────────
+  // ── 15Hz 双摇杆独立混控通道（左手油门前后 Vx + 右手方向转向 Wz，带三次方慢速精控曲线）──
+
+  static double _applyFineCurve(double raw, {double deadzone = 0.08}) {
+    final absVal = raw.abs().clamp(0.0, 1.0);
+    if (absVal < deadzone) return 0.0;
+    final s = (absVal - deadzone) / (1.0 - deadzone);
+    final curved = 0.25 * s + 0.75 * s * s * s;
+    return raw >= 0.0 ? curved : -curved;
+  }
+
+  void _recomputeTeleopFromRaw() {
+    final curMaxVx = _fineControlMode ? fineMaxVx : maxVx;
+    final staticMaxWz = _fineControlMode ? fineMaxWz : maxWz;
+    final moveMaxWz = _fineControlMode ? fineMovingMaxWz : movingMaxWz;
+    _joyVx = _applyFineCurve(_rawThrottle) * curMaxVx;
+
+    final absS = _rawSteer.abs().clamp(0.0, 1.0);
+    if (absS < 0.08) {
+      _joyWz = 0.0;
+    } else {
+      final s = (absS - 0.08) / 0.92;
+      final curve = 0.35 * s + 0.65 * s * s * s;
+      // robot_bridge 在行进中按 moving=clamp(|vx|/0.10, 0, 1) 线性缩放 u_wz=wz*(0.17/0.45)，
+      // 而底盘 MCU 硬件转向死区约 |u_wz|≈0.11；若行进中仍发 0.02~0.26 rad/s 会全部落入 MCU 死区导致“不能边走边转”。
+      // 因此随 |vx| 连续抬升起步与上限到 MCU 死区之上，同时保持原地转向轻柔防过冲。
+      final moving = (_joyVx.abs() / 0.10).clamp(0.0, 1.0);
+      final staticFloor = math.min(0.13, staticMaxWz);
+      final movingFloor = _fineControlMode ? 0.44 : 0.46;
+      final floorWz = staticFloor + (movingFloor - staticFloor) * moving;
+      final peakWz = staticMaxWz + (moveMaxWz - staticMaxWz) * moving;
+      final mag = floorWz + (peakWz - floorWz) * curve;
+      _joyWz = _rawSteer >= 0.0 ? mag : -mag;
+    }
+  }
 
   void _syncTeleopLoop() {
     if (!canTeleop) {
@@ -214,13 +338,15 @@ class RobotController extends ChangeNotifier {
       stopJoystick();
       return;
     }
-    _joyVx = (-normY).clamp(-1.0, 1.0) * maxVx;
+    _rawThrottle = (-normY).clamp(-1.0, 1.0);
+    _recomputeTeleopFromRaw();
     _syncTeleopLoop();
   }
 
   void releaseLeftThrottle() {
     final hadVx = _joyVx.abs() >= 0.004;
-    _joyVx = 0.0;
+    _rawThrottle = 0.0;
+    _recomputeTeleopFromRaw();
     if (_joyWz.abs() >= 0.004 && canTeleop) {
       _client.sendTeleop(0.0, _joyWz);
     } else if (hadVx || _teleopTimer != null) {
@@ -234,13 +360,15 @@ class RobotController extends ChangeNotifier {
       stopJoystick();
       return;
     }
-    _joyWz = (-normX).clamp(-1.0, 1.0) * maxWz;
+    _rawSteer = (-normX).clamp(-1.0, 1.0);
+    _recomputeTeleopFromRaw();
     _syncTeleopLoop();
   }
 
   void releaseRightSteering() {
     final hadWz = _joyWz.abs() >= 0.004;
-    _joyWz = 0.0;
+    _rawSteer = 0.0;
+    _recomputeTeleopFromRaw();
     if (_joyVx.abs() >= 0.004 && canTeleop) {
       _client.sendTeleop(_joyVx, 0.0);
     } else if (hadWz || _teleopTimer != null) {
@@ -253,14 +381,17 @@ class RobotController extends ChangeNotifier {
       stopJoystick();
       return;
     }
-    _joyVx = (-normY).clamp(-1.0, 1.0) * maxVx;
-    _joyWz = (-normX).clamp(-1.0, 1.0) * maxWz;
+    _rawThrottle = (-normY).clamp(-1.0, 1.0);
+    _rawSteer = (-normX).clamp(-1.0, 1.0);
+    _recomputeTeleopFromRaw();
     _syncTeleopLoop();
   }
 
   void _stopJoystickTimerOnly() {
     _teleopTimer?.cancel();
     _teleopTimer = null;
+    _rawThrottle = 0.0;
+    _rawSteer = 0.0;
     _joyVx = 0.0;
     _joyWz = 0.0;
   }
@@ -320,13 +451,36 @@ class RobotController extends ChangeNotifier {
   }
 
   Future<void> refreshCurrentMapData({String? mapName}) async {
+    final target = mapName ?? editableMapName;
     await _exec(
       Cmd.getMapData,
-      data: mapName != null ? {'map_name': mapName} : const {},
+      data: target != null ? {'map_name': target} : const {},
       onSuccess: (d) {
         _handleMapFrame(MapFrameData.fromJson(d));
       },
     );
+  }
+
+  Future<void> previewMap(String mapName) async {
+    await _exec(
+      Cmd.getMapData,
+      data: {'map_name': mapName},
+      okToast: '已载入车端地图 $mapName，可直接点选标点或设置返航点',
+      onSuccess: (d) {
+        _handleMapFrame(MapFrameData.fromJson(d));
+      },
+    );
+  }
+
+  Future<void> syncAllData() async {
+    await refreshMaps();
+    final target = editableMapName;
+    if (_status.state == SysState.mapping) {
+      await refreshCurrentMapData();
+    } else if (target != null) {
+      await refreshCurrentMapData(mapName: target);
+    }
+    _pushToast('已与车端同步全部地图、点位与路线 (${_savedMaps.length} 张地图)');
   }
 
   Future<void> startMapping() async {
@@ -377,19 +531,22 @@ class RobotController extends ChangeNotifier {
     double yaw = 0.0,
     bool isHome = false,
   }) async {
+    final targetMap = editableMapName;
     final ok = await _exec(
       Cmd.recordPoint,
       data: {
+        if (targetMap != null) 'map_name': targetMap,
         'name': name.trim(),
         'x': double.parse(x.toStringAsFixed(3)),
         'y': double.parse(y.toStringAsFixed(3)),
         'yaw': double.parse(yaw.toStringAsFixed(3)),
         'is_home': isHome,
       },
-      okToast: '已在地图选点处创建点位',
+      okToast: '已在地图选点处保存点位并同步至车端',
     );
     if (ok) {
-      await refreshCurrentMapData();
+      await refreshCurrentMapData(mapName: targetMap);
+      await refreshMaps();
     }
   }
 
@@ -399,9 +556,11 @@ class RobotController extends ChangeNotifier {
     double? x,
     double? y,
   }) async {
+    final targetMap = editableMapName;
     final ok = await _exec(
       Cmd.setHome,
       data: {
+        if (targetMap != null) 'map_name': targetMap,
         if (pointId != null) 'point_id': pointId,
         if (x != null && y != null) ...{
           'x': double.parse(x.toStringAsFixed(3)),
@@ -410,21 +569,27 @@ class RobotController extends ChangeNotifier {
         },
         'use_current_pose': useCurrentPose,
       },
-      okToast: '返航点已更新',
+      okToast: '返航点已更新并同步至车端',
     );
     if (ok) {
-      await refreshCurrentMapData();
+      await refreshCurrentMapData(mapName: targetMap);
+      await refreshMaps();
     }
   }
 
   Future<void> deletePoint(String pointId) async {
+    final targetMap = editableMapName;
     final ok = await _exec(
       Cmd.deletePoint,
-      data: {'point_id': pointId},
+      data: {
+        if (targetMap != null) 'map_name': targetMap,
+        'point_id': pointId,
+      },
       okToast: '点位已删除',
     );
     if (ok) {
-      await refreshCurrentMapData();
+      await refreshCurrentMapData(mapName: targetMap);
+      await refreshMaps();
     }
   }
 
@@ -456,7 +621,28 @@ class RobotController extends ChangeNotifier {
 
   Future<void> stopNavigation() async {
     stopJoystick();
+    _lastInitialPose = null;
     await _exec(Cmd.stopNav, okToast: '已退出导航模式');
+  }
+
+  Future<bool> setInitialPose(double x, double y, double yaw) async {
+    stopJoystick();
+    final deg = (yaw * 180.0 / math.pi).round();
+    final ok = await _exec(
+      Cmd.setInitialPose,
+      data: {
+        'x': double.parse(x.toStringAsFixed(3)),
+        'y': double.parse(y.toStringAsFixed(3)),
+        'yaw': double.parse(yaw.toStringAsFixed(4)),
+      },
+      okToast:
+          '已下发初始位姿 (${x.toStringAsFixed(2)}, ${y.toStringAsFixed(2)}, $deg°)，正在 3D 精配准...',
+      onSuccess: (_) {
+        _lastInitialPose = Pose2D(x: x, y: y, yaw: yaw);
+        _safeNotify();
+      },
+    );
+    return ok;
   }
 
   Future<void> saveRoute({
@@ -464,24 +650,36 @@ class RobotController extends ChangeNotifier {
     required List<String> pointIds,
     bool loop = true,
   }) async {
+    final targetMap = editableMapName;
     final ok = await _exec(
       Cmd.saveRoute,
-      data: {'name': name.trim(), 'point_ids': pointIds, 'loop': loop},
-      okToast: '巡逻路线已保存',
+      data: {
+        if (targetMap != null) 'map_name': targetMap,
+        'name': name.trim(),
+        'point_ids': pointIds,
+        'loop': loop,
+      },
+      okToast: '巡逻路线已保存并同步至车端',
     );
     if (ok) {
-      await refreshCurrentMapData();
+      await refreshCurrentMapData(mapName: targetMap);
+      await refreshMaps();
     }
   }
 
   Future<void> deleteRoute(String routeId) async {
+    final targetMap = editableMapName;
     final ok = await _exec(
       Cmd.deleteRoute,
-      data: {'route_id': routeId},
+      data: {
+        if (targetMap != null) 'map_name': targetMap,
+        'route_id': routeId,
+      },
       okToast: '路线已删除',
     );
     if (ok) {
-      await refreshCurrentMapData();
+      await refreshCurrentMapData(mapName: targetMap);
+      await refreshMaps();
     }
   }
 

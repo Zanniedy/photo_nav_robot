@@ -23,8 +23,8 @@ MAX_ROUTES = 100
 @dataclass(frozen=True)
 class SliceConfig:
     ground_z: float = 0.0
-    z_min: float = 0.10
-    z_max: float = 1.50
+    z_min: float = 0.18
+    z_max: float = 1.40
     resolution: float = 0.05
     padding_cells: int = 4
 
@@ -157,16 +157,63 @@ def read_pcd_xyz(path: Path | str) -> np.ndarray:
     raise CommandError(ErrCode.SAVE_FAILED, f'不支持的 PCD DATA 模式: {data_mode}')
 
 
+def read_keyframes_xyz(path: Path | str) -> np.ndarray:
+    kf_path = Path(path)
+    if not kf_path.is_file():
+        return np.zeros((0, 3), dtype=np.float64)
+    rows: list[tuple[float, float, float]] = []
+    for raw_line in kf_path.read_text(encoding='utf-8', errors='replace').splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        parts = line.split()
+        # 标准 keyframes.txt 格式: id time session x y z qx qy qz qw num_points
+        if len(parts) < 10:
+            continue
+        try:
+            x, y, z = float(parts[3]), float(parts[4]), float(parts[5])
+        except ValueError:
+            continue
+        if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+            rows.append((x, y, z))
+    if not rows:
+        return np.zeros((0, 3), dtype=np.float64)
+    return np.asarray(rows, dtype=np.float64).reshape((-1, 3))
+
+
+def _estimate_local_ground_z(pts_xy: np.ndarray, keyframes_xyz: np.ndarray) -> np.ndarray:
+    kf_xy = keyframes_xyz[:, :2]
+    kf_z = keyframes_xyz[:, 2]
+    n = len(pts_xy)
+    out = np.empty(n, dtype=np.float64)
+    chunk = 8192
+    for start in range(0, n, chunk):
+        end = min(n, start + chunk)
+        sub = pts_xy[start:end].astype(np.float64)
+        dx = sub[:, 0:1] - kf_xy[None, :, 0]
+        dy = sub[:, 1:2] - kf_xy[None, :, 1]
+        nearest = np.argmin(dx * dx + dy * dy, axis=1)
+        out[start:end] = kf_z[nearest]
+    return out
+
+
 def project_points_to_grid(
     xyz: np.ndarray,
     cfg: SliceConfig,
+    keyframes_xyz: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float, float]:
     if xyz.size == 0:
         raise CommandError(ErrCode.SAVE_FAILED, '点云为空，无法生成 2D 栅格地图')
 
-    z_low = cfg.ground_z + cfg.z_min
-    z_high = cfg.ground_z + cfg.z_max
-    sliced = xyz[(xyz[:, 2] >= z_low) & (xyz[:, 2] <= z_high)]
+    if keyframes_xyz is not None and len(keyframes_xyz) > 0:
+        ref_z = _estimate_local_ground_z(xyz[:, :2], keyframes_xyz)
+        z_rel = xyz[:, 2].astype(np.float64) - ref_z
+        sliced = xyz[(z_rel >= cfg.z_min) & (z_rel <= cfg.z_max)]
+    else:
+        z_low = cfg.ground_z + cfg.z_min
+        z_high = cfg.ground_z + cfg.z_max
+        sliced = xyz[(xyz[:, 2] >= z_low) & (xyz[:, 2] <= z_high)]
+
     if len(sliced) == 0:
         # 若切片区间内无障碍点，按整幅点云外接框生成无障碍三值地图
         bounds_pts = xyz
@@ -189,8 +236,10 @@ def project_points_to_grid(
     origin_y = min_gy * res
     cells = np.full((height, width), -1, dtype=np.int8)
     if len(sliced) > 0:
-        cols = np.floor((sliced[:, 0] - origin_x) / res).astype(np.int64)
-        rows = np.floor((sliced[:, 1] - origin_y) / res).astype(np.int64)
+        sx = sliced[:, 0].astype(np.float64)
+        sy = sliced[:, 1].astype(np.float64)
+        cols = np.floor((sx - origin_x) / res + 1e-9).astype(np.int64)
+        rows = np.floor((sy - origin_y) / res + 1e-9).astype(np.int64)
         valid = (cols >= 0) & (cols < width) & (rows >= 0) & (rows < height)
         cells[rows[valid], cols[valid]] = 100
     return cells, origin_x, origin_y
@@ -438,8 +487,10 @@ class MapStore:
                     raise CommandError(ErrCode.SAVE_FAILED, f'3D 地图包缺少 {req_file}')
 
             xyz = read_pcd_xyz(staging / 'map.pcd')
-            cells, ox, oy = project_points_to_grid(xyz, self.slice_cfg)
+            kf_xyz = read_keyframes_xyz(staging / 'keyframes.txt')
+            cells, ox, oy = project_points_to_grid(xyz, self.slice_cfg, keyframes_xyz=kf_xyz)
             write_pgm_and_yaml(staging, cells, self.slice_cfg.resolution, ox, oy, 0.0)
+            (staging / '.slope_aware_v1').write_text('1\n', encoding='utf-8')
 
             draft_pts, draft_home = self.list_draft()
             doc = {
@@ -497,7 +548,44 @@ class MapStore:
             for req_file in ('map.yaml', 'map.pgm', 'keyframes.txt', 'clouds.bin', 'map.pcd'):
                 if not (mdir / req_file).is_file():
                     raise CommandError(ErrCode.NOT_FOUND, f'地图 {map_name} 缺少必要文件: {req_file}')
+            marker = mdir / '.slope_aware_v1'
+            if not marker.is_file():
+                kf_xyz = read_keyframes_xyz(mdir / 'keyframes.txt')
+                if len(kf_xyz) > 0:
+                    xyz = read_pcd_xyz(mdir / 'map.pcd')
+                    if xyz.size > 0:
+                        meta = yaml.safe_load((mdir / 'map.yaml').read_text(encoding='utf-8')) or {}
+                        res = float(meta.get('resolution', self.slice_cfg.resolution))
+                        upgrade_cfg = SliceConfig(
+                            ground_z=self.slice_cfg.ground_z,
+                            z_min=max(self.slice_cfg.z_min, 0.18),
+                            z_max=min(self.slice_cfg.z_max, 1.40),
+                            resolution=res,
+                            padding_cells=self.slice_cfg.padding_cells,
+                        )
+                        cells, ox, oy = project_points_to_grid(
+                            xyz, upgrade_cfg, keyframes_xyz=kf_xyz
+                        )
+                        write_pgm_and_yaml(mdir, cells, res, ox, oy, 0.0)
+                marker.write_text('1\n', encoding='utf-8')
             return mdir
+
+    def estimate_map_z(self, map_name: str | None, x: float, y: float) -> float:
+        """结合 keyframes.txt 估计地图 (x, y) 处的局部地面/车体高度 z，避免跨度大地图 z 漂移导致初值悬空。"""
+        if not map_name:
+            return float(self.slice_cfg.ground_z)
+        with self._lock:
+            try:
+                mdir = self._map_dir(map_name)
+            except CommandError:
+                return float(self.slice_cfg.ground_z)
+            kf_xyz = read_keyframes_xyz(mdir / 'keyframes.txt')
+            if len(kf_xyz) == 0:
+                return float(self.slice_cfg.ground_z)
+            dx = kf_xyz[:, 0] - float(x)
+            dy = kf_xyz[:, 1] - float(y)
+            idx = int(np.argmin(dx * dx + dy * dy))
+            return float(kf_xyz[idx, 2])
 
     def get_map_bundle(self, map_name: str) -> dict[str, Any]:
         with self._lock:

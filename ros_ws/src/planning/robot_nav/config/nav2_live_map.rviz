@@ -6,8 +6,6 @@ Panels:
       Splitter Ratio: 0.5
   - Class: rviz_common/Tool Properties
     Name: Tool Properties
-  - Class: nav2_rviz_plugins/Navigation 2
-    Name: Navigation 2
 Visualization Manager:
   Class: ""
   Displays:
@@ -20,7 +18,7 @@ Visualization Manager:
       Alpha: 0.25
       Value: true
     - Class: rviz_default_plugins/Map
-      Name: Live UGV Map
+      Name: Nav Static Map (/map)
       Alpha: 0.8
       Color Scheme: map
       Topic:
@@ -31,8 +29,19 @@ Visualization Manager:
         History Policy: Keep Last
       Value: true
     - Class: rviz_default_plugins/Map
+      Name: Live Mapping Grid (/map2d)
+      Alpha: 0.8
+      Color Scheme: map
+      Topic:
+        Value: /map2d
+        Depth: 1
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Value: true
+    - Class: rviz_default_plugins/Map
       Name: Global Costmap
-      Alpha: 0.35
+      Alpha: 0.30
       Color Scheme: costmap
       Topic:
         Value: /global_costmap/costmap
@@ -41,20 +50,56 @@ Visualization Manager:
         Reliability Policy: Reliable
         History Policy: Keep Last
       Value: true
-    - Class: rviz_default_plugins/Path
-      Name: Nav2 Plan
+    - Class: rviz_default_plugins/Map
+      Name: Local Obstacle Grid (/planning/local_costmap)
+      Alpha: 0.45
+      Color Scheme: costmap
       Topic:
-        Value: /plan
+        Value: /planning/local_costmap
+        Depth: 1
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Value: true
+    - Class: rviz_default_plugins/LaserScan
+      Name: Projected Scan (/scan)
+      Topic:
+        Value: /scan
+        Depth: 5
+        Durability Policy: Volatile
+        Reliability Policy: Best Effort
+        History Policy: Keep Last
+      Size (m): 0.04
+      Style: Flat Squares
+      Color Transformer: FlatColor
+      Color: 255; 60; 60
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: Global Path (/planning/global_path)
+      Topic:
+        Value: /planning/global_path
         Depth: 5
         Durability Policy: Volatile
         Reliability Policy: Reliable
         History Policy: Keep Last
-      Color: 0; 255; 0
+      Color: 0; 220; 120
       Line Style: Billboards
       Line Width: 0.04
       Value: true
+    - Class: rviz_default_plugins/Path
+      Name: Local Smooth Path (/planning/local_path)
+      Topic:
+        Value: /planning/local_path
+        Depth: 5
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Color: 255; 170; 0
+      Line Style: Billboards
+      Line Width: 0.05
+      Value: true
     - Class: rviz_default_plugins/Odometry
-      Name: LIO Odom
+      Name: LIO Odom (/processing/odometry)
       Topic:
         Value: /processing/odometry
         Depth: 5
@@ -63,7 +108,19 @@ Visualization Manager:
         History Policy: Keep Last
       Shape: Arrow
       Color: 255; 255; 0
+      Keep: 20
       Value: true
+    - Class: rviz_default_plugins/PointCloud2
+      Name: 3D Map Cloud (/zhao_lio/map, optional)
+      Topic:
+        Value: /zhao_lio/map
+        Depth: 1
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Size (m): 0.05
+      Style: Points
+      Value: false
     - Class: rviz_default_plugins/TF
       Name: TF
       Show Names: true

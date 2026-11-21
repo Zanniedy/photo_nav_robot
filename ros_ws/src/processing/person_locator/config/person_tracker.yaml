@@ -14,7 +14,16 @@ person_tracker:
     track_frame: map           # 只建图/没有 map 时可以改成 lio_odom
     base_frame: base_footprint
 
-    # 激光取距离
+    # 3D 动态点云匹配（扣除静态 map.pcd 体素后在相机视椎体内聚簇匹配，无 3D 流时回退 /scan）
+    use_dynamic_cloud: true
+    cloud_topic: /processing/cloud_world
+    static_map_pcd: ""         # nav_session.launch.py 会自动注入当前地图的 map.pcd
+    dynamic_voxel_size: 0.25
+    dynamic_min_z_rel: 0.25
+    dynamic_max_z_rel: 1.85
+    dynamic_cloud_max_age: 0.8
+
+    # 激光取距离（2D /scan 回退参数）
     window_shrink: 0.6         # 扇形宽度 = 框宽 × 这个系数（框边上多是背景）
     body_radius: 0.12          # 激光打到人前表面，质心往后推这么多
     cluster_jump: 0.15         # 相邻激光点超过这个距离就断成两簇 m

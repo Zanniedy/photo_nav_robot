@@ -34,6 +34,7 @@ class TargetMap {
  public:
   explicit TargetMap(const RegistrationParams& p = RegistrationParams());
   void build(const std::vector<Eigen::Vector3f>& pts);
+  void insert(const std::vector<Eigen::Vector3f>& pts);
   bool empty() const { return num_points_ == 0; }
   std::size_t num_points() const { return num_points_; }
   const zhao_lio::OctVoxMap& coarse() const { return *coarse_; }
@@ -48,8 +49,14 @@ struct RegistrationResult {
   bool converged = false;
   Pose T = Pose::Identity();    // target <- source
   int num_points = 0;
+  int num_matched = 0;
   int num_inliers = 0;
+  int num_tight_inliers = 0;    // |point-to-plane| < 0.08 m
+  int wall_inliers = 0;         // inliers on non-horizontal planes (|n.z| < 0.65)
   double inlier_ratio = 0.0;
+  double tight_inlier_ratio = 0.0;
+  double wall_inlier_ratio = 0.0;
+  double map_overlap_ratio = 0.0;  // fraction of source points within 0.25 m of target map
   double rmse = 0.0;            // m, over inliers
   Mat6 info = Mat6::Zero();     // on the right perturbation of T
   SqrtInfo sqrt_info;           // observable directions only

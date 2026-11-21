@@ -34,7 +34,7 @@ class _VirtualJoystickState extends State<VirtualJoystick> {
 
   void _updateFromLocal(Offset localPos) {
     final radius = widget.size / 2.0;
-    final maxTravel = radius * 0.64;
+    final maxTravel = radius * 0.76;
     Offset delta = localPos - Offset(radius, radius);
 
     // 圆盘内自由触控，但按模式突出主通道导轨反馈，手感像真实航模遥控器圆盘摇杆

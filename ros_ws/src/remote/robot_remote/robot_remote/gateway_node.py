@@ -148,29 +148,73 @@ class GatewayServer:
             'download_path': '/app/Max_robot.apk',
         }
 
+    async def _send_http_json(
+        self,
+        writer: asyncio.StreamWriter,
+        payload: dict[str, Any],
+        status: str = '200 OK',
+    ) -> None:
+        body = dumps_json(payload).encode('utf-8')
+        header = (
+            f'HTTP/1.1 {status}\r\n'
+            'Content-Type: application/json; charset=utf-8\r\n'
+            f'Content-Length: {len(body)}\r\n'
+            'Cache-Control: no-store\r\n'
+            'Connection: close\r\n\r\n'
+        ).encode('ascii')
+        writer.write(header + body)
+        await writer.drain()
+
     async def _handle_http(
         self,
         method: str,
         req_path: str,
         peer: str,
         writer: asyncio.StreamWriter,
+        body: bytes = b'',
     ) -> bool:
         clean_path = req_path.split('?', 1)[0]
+
+        # 外部 AI / 语音拍照系统 HTTP 轻量对接接口（与 WebSocket 5001~5004 等价）
+        if clean_path == '/api/v1/interaction/status' and method == 'GET':
+            ack = self.dispatcher.dispatch(
+                parse_request(dumps_json({'cmd': int(Cmd.GET_INTERACTION_STATUS), 'req_id': 'http', 'data': {}})),
+                client_id=f'http:{peer}',
+            )
+            await self._send_http_json(writer, ack or {'ok': True})
+            return True
+
+        http_post_map = {
+            '/api/v1/interaction/heartbeat': Cmd.INTERACTION_HEARTBEAT,
+            '/api/v1/interaction/done': Cmd.INTERACTION_DONE,
+            '/api/v1/led': Cmd.SET_LED,
+        }
+        if clean_path in http_post_map and method == 'POST':
+            import json
+            try:
+                data = json.loads(body.decode('utf-8')) if body.strip() else {}
+                if not isinstance(data, dict):
+                    raise ValueError('JSON body must be an object')
+            except Exception as exc:  # noqa: BLE001
+                await self._send_http_json(
+                    writer, {'ok': False, 'code': 'BAD_REQUEST', 'msg': str(exc)}, status='400 Bad Request'
+                )
+                return True
+            cmd_code = http_post_map[clean_path]
+            env = parse_request(dumps_json({'cmd': int(cmd_code), 'req_id': 'http', 'data': data}))
+            ack = self.dispatcher.dispatch(env, client_id=f'http:{peer}')
+            await self._flush_events()
+            status = '200 OK' if (ack and ack.get('ok')) else '409 Conflict'
+            await self._send_http_json(writer, ack or {'ok': True}, status=status)
+            self._log(f'HTTP 外部交互接口 [{peer}] {clean_path} -> ok={bool(ack and ack.get("ok"))}')
+            return True
+
         if method != 'GET':
             return False
 
         if clean_path == '/app/version':
             _, info = self._resolve_apk_info()
-            body = dumps_json(info).encode('utf-8')
-            header = (
-                'HTTP/1.1 200 OK\r\n'
-                'Content-Type: application/json; charset=utf-8\r\n'
-                f'Content-Length: {len(body)}\r\n'
-                'Cache-Control: no-store\r\n'
-                'Connection: close\r\n\r\n'
-            ).encode('ascii')
-            writer.write(header + body)
-            await writer.drain()
+            await self._send_http_json(writer, info)
             self._log(f'OTA 版本查询 [{peer}] -> available={info["available"]} build={info["build_id"]}')
             return True
 
@@ -362,13 +406,13 @@ def main(argv: list[str] | None = None) -> None:
     slice_raw = raw_cfg.get('slice') or {}
     slice_cfg = SliceConfig(
         ground_z=float(slice_raw.get('ground_z', 0.0)),
-        z_min=float(slice_raw.get('z_min', 0.10)),
-        z_max=float(slice_raw.get('z_max', 1.50)),
+        z_min=float(slice_raw.get('z_min', 0.18)),
+        z_max=float(slice_raw.get('z_max', 1.40)),
         resolution=float(slice_raw.get('resolution', 0.05)),
     )
     gw_cfg = GatewayConfig(
-        max_vx=float(raw_cfg.get('max_vx', 0.35)),
-        max_wz=float(raw_cfg.get('max_wz', 0.80)),
+        max_vx=float(raw_cfg.get('max_vx', 0.28)),
+        max_wz=float(raw_cfg.get('max_wz', 0.50)),
         teleop_timeout_s=float(raw_cfg.get('teleop_timeout_s', 0.30)),
         maps_root=maps_root,
         slice_cfg=slice_cfg,

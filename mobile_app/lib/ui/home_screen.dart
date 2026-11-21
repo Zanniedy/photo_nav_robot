@@ -19,6 +19,8 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+  bool _initialPoseMode = false;
+  bool _markPointMode = false;
 
   @override
   void initState() {
@@ -34,6 +36,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _onControllerUpdate() {
     if (!mounted) return;
+    if (_initialPoseMode && !widget.controller.canSetInitialPose) {
+      _initialPoseMode = false;
+    }
+    if (_markPointMode && !widget.controller.canMarkPointsOnMap) {
+      _markPointMode = false;
+    }
     final toast = widget.controller.consumeToast();
     if (toast != null && toast.isNotEmpty) {
       ScaffoldMessenger.of(context)
@@ -43,6 +51,39 @@ class _HomeScreenState extends State<HomeScreen> {
         );
     }
     setState(() {});
+  }
+
+  void _toggleInitialPoseMode() {
+    if (!widget.controller.canSetInitialPose) return;
+    setState(() {
+      _initialPoseMode = !_initialPoseMode;
+      if (_initialPoseMode) {
+        _markPointMode = false;
+        widget.controller.stopJoystick();
+      }
+    });
+  }
+
+  void _toggleMarkPointMode() {
+    if (!widget.controller.canMarkPointsOnMap) return;
+    setState(() {
+      _markPointMode = !_markPointMode;
+      if (_markPointMode) {
+        _initialPoseMode = false;
+        widget.controller.stopJoystick();
+      }
+    });
+  }
+
+  Future<void> _handleInitialPosePicked(
+    double wx,
+    double wy,
+    double yaw,
+  ) async {
+    setState(() {
+      _initialPoseMode = false;
+    });
+    await widget.controller.setInitialPose(wx, wy, yaw);
   }
 
   Future<void> _showConnectDialog() async {
@@ -316,10 +357,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   widget.controller.gotoPoint(pt.id);
                 },
               ),
-            if (!pt.isHome &&
-                (st == SysState.mapping ||
-                    st == SysState.navReady ||
-                    st == SysState.patrolPaused))
+            if (!pt.isHome && widget.controller.canMarkPointsOnMap)
               ListTile(
                 leading: const Icon(Icons.home, color: Colors.amber),
                 title: const Text('设为返航点（Home）'),
@@ -328,9 +366,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   widget.controller.setHomePoint(pointId: pt.id);
                 },
               ),
-            if (st == SysState.mapping ||
-                st == SysState.navReady ||
-                st == SysState.patrolPaused)
+            if (widget.controller.canMarkPointsOnMap)
               ListTile(
                 leading:
                     const Icon(Icons.delete_outline, color: Colors.redAccent),
@@ -403,10 +439,9 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!ctrl.connected) return;
     final st = ctrl.status.state;
     final canGoto = st == SysState.navReady || st == SysState.patrolPaused;
-    final canMark = st == SysState.mapping ||
-        st == SysState.navReady ||
-        st == SysState.patrolPaused;
-    if (!canGoto && !canMark) return;
+    final canMark = ctrl.canMarkPointsOnMap;
+    final canInit = ctrl.canSetInitialPose;
+    if (!canGoto && !canMark && !canInit) return;
 
     showModalBottomSheet<void>(
       context: context,
@@ -420,6 +455,15 @@ class _HomeScreenState extends State<HomeScreen> {
                 '地图坐标 (${wx.toStringAsFixed(2)}m, ${wy.toStringAsFixed(2)}m)',
               ),
             ),
+            if (canInit)
+              ListTile(
+                leading: const Icon(Icons.explore, color: Colors.amberAccent),
+                title: const Text('手动设初始位姿（按住拖车头方向）'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  if (!_initialPoseMode) _toggleInitialPoseMode();
+                },
+              ),
             if (canGoto)
               ListTile(
                 leading: const Icon(Icons.navigation, color: Colors.greenAccent),
@@ -473,6 +517,26 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (s == SysState.idle) {
       return [
+        if (ctrl.canMarkPointsOnMap) ...[
+          FilledButton.tonalIcon(
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              backgroundColor: _markPointMode ? const Color(0xFF006680) : null,
+            ),
+            onPressed: _toggleMarkPointMode,
+            icon: Icon(
+              _markPointMode ? Icons.check : Icons.edit_location_alt,
+              size: 15,
+              color: _markPointMode ? Colors.cyanAccent : null,
+            ),
+            label: Text(
+              _markPointMode ? '完成标点' : '地图标点',
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+          const SizedBox(width: 6),
+        ],
         FilledButton.tonalIcon(
           style: btnStyle,
           onPressed: ctrl.startMapping,
@@ -502,6 +566,22 @@ class _HomeScreenState extends State<HomeScreen> {
           label: const Text('记点', style: TextStyle(fontSize: 12)),
         ),
         const SizedBox(width: 6),
+        if (ctrl.canMarkPointsOnMap) ...[
+          OutlinedButton.icon(
+            style: outStyle,
+            onPressed: saving ? null : _toggleMarkPointMode,
+            icon: Icon(
+              _markPointMode ? Icons.check : Icons.edit_location_alt,
+              size: 15,
+              color: _markPointMode ? Colors.cyanAccent : null,
+            ),
+            label: Text(
+              _markPointMode ? '完成' : '图上标点',
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+          const SizedBox(width: 6),
+        ],
         OutlinedButton.icon(
           style: outStyle,
           onPressed:
@@ -531,6 +611,48 @@ class _HomeScreenState extends State<HomeScreen> {
 
     // 导航 / 重定位 / 巡逻 / 返航态
     return [
+      if (ctrl.canSetInitialPose) ...[
+        FilledButton.tonalIcon(
+          style: FilledButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            backgroundColor: (_initialPoseMode || s == SysState.relocalizing)
+                ? const Color(0xFF5A3B08)
+                : null,
+          ),
+          onPressed: _toggleInitialPoseMode,
+          icon: Icon(
+            _initialPoseMode ? Icons.close : Icons.explore,
+            size: 15,
+            color: Colors.amberAccent,
+          ),
+          label: Text(
+            _initialPoseMode ? '取消初值' : '设初值',
+            style: const TextStyle(
+              fontSize: 12,
+              color: Colors.amberAccent,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+        const SizedBox(width: 5),
+      ],
+      if (ctrl.canMarkPointsOnMap) ...[
+        OutlinedButton.icon(
+          style: outStyle,
+          onPressed: _toggleMarkPointMode,
+          icon: Icon(
+            _markPointMode ? Icons.check : Icons.edit_location_alt,
+            size: 15,
+            color: _markPointMode ? Colors.cyanAccent : Colors.lightBlueAccent,
+          ),
+          label: Text(
+            _markPointMode ? '完成标点' : '地图标点',
+            style: const TextStyle(fontSize: 12),
+          ),
+        ),
+        const SizedBox(width: 5),
+      ],
       if (s == SysState.patrolling)
         FilledButton.tonalIcon(
           style: btnStyle,
@@ -593,7 +715,17 @@ class _HomeScreenState extends State<HomeScreen> {
         child: SafeArea(
           child: isMapping
               ? MappingPanel(controller: ctrl)
-              : NavigationPanel(controller: ctrl),
+              : NavigationPanel(
+                  controller: ctrl,
+                  onRequestInitialPose: () {
+                    Navigator.of(context).pop();
+                    if (!_initialPoseMode) _toggleInitialPoseMode();
+                  },
+                  onRequestMarkPoint: () {
+                    Navigator.of(context).pop();
+                    if (!_markPointMode) _toggleMarkPointMode();
+                  },
+                ),
         ),
       ),
       appBar: PreferredSize(
@@ -669,6 +801,17 @@ class _HomeScreenState extends State<HomeScreen> {
                       : Colors.white54,
                 ),
               ),
+            if (ctrl.connected)
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                tooltip: '从车端同步最新地图、点位与巡逻路线',
+                onPressed: ctrl.syncAllData,
+                icon: const Icon(
+                  Icons.sync,
+                  size: 18,
+                  color: Colors.cyanAccent,
+                ),
+              ),
             IconButton(
               visualDensity: VisualDensity.compact,
               tooltip: hasUpdate ? '发现新版本，点击一键更新' : '检查远程更新',
@@ -732,32 +875,79 @@ class _HomeScreenState extends State<HomeScreen> {
                 mapImage: ctrl.mapImage,
                 robotPose: st.pose,
                 activeTargetId: st.task?.targetPointId,
+                initialPoseMode: _initialPoseMode,
+                markPointMode: _markPointMode,
+                pendingInitialPose: ctrl.lastInitialPose,
                 onPointTap: _onPointTapped,
                 onMapLongPress: _onMapLongPressed,
+                onMapTapToMark: _showNameAndSavePointAt,
+                onInitialPosePicked: _handleInitialPosePicked,
+                onCancelInitialPoseMode: () =>
+                    setState(() => _initialPoseMode = false),
+                onCancelMarkPointMode: () =>
+                    setState(() => _markPointMode = false),
               ),
             ),
-            // 左手圆盘摇杆：前后移动 (Vx)
-            if (ctrl.showJoystick)
+            // 左手圆盘摇杆：前后移动 (Vx)（设初值/标点模式下暂隐避免遮挡地图）
+            if (ctrl.showJoystick && !_initialPoseMode && !_markPointMode)
               Positioned(
                 left: 22,
                 bottom: 16,
                 child: VirtualJoystick(
-                  size: 138,
+                  size: 148,
                   mode: JoystickMode.verticalOnly,
                   label: '前后',
                   onChanged: (_, ny) => ctrl.updateLeftThrottle(ny),
                   onReleased: ctrl.releaseLeftThrottle,
                 ),
               ),
+            // 底部居中：慢速精控 / 标准档 一键切换胶囊按钮
+            if (ctrl.showJoystick && !_initialPoseMode && !_markPointMode)
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 18),
+                  child: ActionChip(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: ctrl.fineControlMode
+                        ? const Color(0xDD10363A)
+                        : const Color(0xDD252E3E),
+                    side: BorderSide(
+                      color: ctrl.fineControlMode
+                          ? const Color(0xFF00E5FF)
+                          : Colors.white30,
+                      width: 1.2,
+                    ),
+                    avatar: Icon(
+                      ctrl.fineControlMode ? Icons.tune : Icons.speed,
+                      size: 15,
+                      color: ctrl.fineControlMode
+                          ? Colors.cyanAccent
+                          : Colors.amberAccent,
+                    ),
+                    label: Text(
+                      ctrl.fineControlMode ? '慢速精控' : '标准速度',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: ctrl.fineControlMode
+                            ? Colors.cyanAccent
+                            : Colors.white,
+                      ),
+                    ),
+                    onPressed: ctrl.toggleFineControl,
+                  ),
+                ),
+              ),
             // 右手圆盘摇杆：左右转向 (Wz)
-            if (ctrl.showJoystick)
+            if (ctrl.showJoystick && !_initialPoseMode && !_markPointMode)
               Positioned(
                 right: 22,
                 bottom: 16,
                 child: VirtualJoystick(
-                  size: 138,
+                  size: 148,
                   mode: JoystickMode.horizontalOnly,
-                  label: '转向',
+                  label: '精控转向',
                   onChanged: (nx, _) => ctrl.updateRightSteering(nx),
                   onReleased: ctrl.releaseRightSteering,
                 ),

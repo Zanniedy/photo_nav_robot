@@ -139,6 +139,10 @@ TEST(FeedforwardWz, MovingRemovesDeadbandLift) {
         EXPECT_LT(u - prev, 0.01);
         prev = u;
     }
+    // 实车标定行进转向门槛高于原地首点（u_moving_floor = 0.192 > 0.17）时，直接抬至 0.192
+    EXPECT_NEAR(feedforward_wz(0.20, t, 0.12, 0.04, 0.6, 1.0, 0.192), 0.192, 1e-9);
+    EXPECT_NEAR(feedforward_wz(-0.20, t, 0.12, 0.04, 0.6, 1.0, 0.192), -0.192, 1e-9);
+    EXPECT_NEAR(feedforward_wz(0.855, t, 0.12, 0.04, 0.6, 1.0, 0.192), 0.30, 1e-9);
 }
 
 TEST(Estop, ZeroesTargetsAndSmoother) {
@@ -158,4 +162,20 @@ TEST(Estop, ZeroesTargetsAndSmoother) {
     EXPECT_EQ(wz.a, 0.0);
     // 解除后从 0 按加加速度起步，不会带着急停前的速度冲出去
     EXPECT_LT(vx.step(0.25, 0.02, 0.4, 0.6, 1.5), 0.01);
+}
+
+TEST(FeedforwardWz, MovingFloorClearsMcuDeadzoneContinuously) {
+    const SpeedTable t = wz_table();  // u_first=0.17 @ v_first=0.45
+    // 低于行进归零门限 0.04 必须归零
+    EXPECT_DOUBLE_EQ(feedforward_wz(0.02, t, 0.12, 0.04, 0.6, 1.0, 0.145), 0.0);
+    // 刚过门限时即抬过 MCU 死区基底 0.145，并在 0.45 rad/s 无缝衔接 0.170
+    const double u_small = feedforward_wz(0.10, t, 0.12, 0.04, 0.6, 1.0, 0.145);
+    const double u_mid   = feedforward_wz(0.30, t, 0.12, 0.04, 0.6, 1.0, 0.145);
+    const double u_join  = feedforward_wz(0.45, t, 0.12, 0.04, 0.6, 1.0, 0.145);
+    EXPECT_GT(u_small, 0.145);
+    EXPECT_LT(u_small, u_mid);
+    EXPECT_NEAR(u_join, 0.17, 1e-9);
+    EXPECT_NEAR(feedforward_wz(-0.30, t, 0.12, 0.04, 0.6, 1.0, 0.145), -u_mid, 1e-9);
+    // 静止 (moving=0) 仍走起步表首 u=0.17
+    EXPECT_NEAR(feedforward_wz(0.20, t, 0.12, 0.04, 0.6, 0.0, 0.145), 0.17, 1e-9);
 }

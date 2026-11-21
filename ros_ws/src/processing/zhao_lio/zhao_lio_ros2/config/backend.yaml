@@ -37,8 +37,24 @@
     backend.loop_sc_thr: 0.3
     backend.loop_nis_prob: 0.9999
 
-    # 定位与状态机（localization）
+    # 定位与状态机（localization：兼容局部场景变化的自动全局重定位 + 定位良好时局部更新 PCD/PGM）
     backend.window: 100
     backend.degraded_to_suspect: 3
     backend.suspect_to_lost: 5
-    backend.reloc_min_inlier_ratio: 0.35
+    backend.reloc_min_inlier_ratio: 0.34
+    backend.reloc_min_map_overlap: 0.65
+    backend.manual_min_map_overlap: 0.52
+    backend.reloc_min_wall_inlier_ratio: 0.12
+    backend.reloc_min_wall_inliers: 75
+    backend.reloc_max_rmse: 0.075
+    backend.reloc_sc_max_dist: 0.42
+    backend.reloc_ambiguity_margin: 0.05
+    backend.reloc_confirm_keyframes: 2
+    backend.local_map_update_enabled: true
+    backend.local_update_radius: 4.5
+    backend.map_update_min_inlier_ratio: 0.36
+    backend.map_update_max_rmse: 0.065
+    backend.map_update_save_interval: 12.0
+    backend.pgm_slice_z_min: 0.18
+    backend.pgm_slice_z_max: 1.40
+

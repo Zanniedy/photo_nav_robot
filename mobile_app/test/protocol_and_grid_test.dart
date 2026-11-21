@@ -16,10 +16,12 @@ void main() {
     final rgba = decodeGridToRgba(b64, 2, 2);
     expect(rgba.length, 16);
 
-    // Top-left pixel of image corresponds to row 1, col 0 -> cell 100 (obstacle: 11, 14, 20)
-    expect(rgba.sublist(0, 4), [11, 14, 20, 255]);
-    // Bottom-left pixel of image corresponds to row 0, col 0 -> cell 255 (semi-transparent unknown)
-    expect(rgba.sublist(8, 12), [30, 36, 48, 90]);
+    // Top-left pixel of image corresponds to row 1, col 0 -> cell 100 (crisp pointcloud dot)
+    expect(rgba.sublist(0, 4), [182, 224, 248, 245]);
+    // Top-right pixel corresponds to row 1, col 1 -> cell 0 (free space: fully transparent, NO white map!)
+    expect(rgba.sublist(4, 8), [0, 0, 0, 0]);
+    // Bottom-left pixel of image corresponds to row 0, col 0 -> cell 255 (unknown: fully transparent)
+    expect(rgba.sublist(8, 12), [0, 0, 0, 0]);
   });
 
   test('MapViewport keeps followed robot centered and inverts screenToWorld accurately', () {

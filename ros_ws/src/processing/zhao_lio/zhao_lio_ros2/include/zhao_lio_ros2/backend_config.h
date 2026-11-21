@@ -86,8 +86,23 @@ inline BackendNodeConfig load_backend_config(rclcpp::Node& n) {
   p.degraded_to_suspect = i("degraded_to_suspect", p.degraded_to_suspect);
   p.suspect_to_lost = i("suspect_to_lost", p.suspect_to_lost);
   p.reloc_min_inlier_ratio = d("reloc_min_inlier_ratio", p.reloc_min_inlier_ratio);
+  p.reloc_min_map_overlap = d("reloc_min_map_overlap", p.reloc_min_map_overlap);
+  p.manual_min_map_overlap = d("manual_min_map_overlap", p.manual_min_map_overlap);
+  p.reloc_min_wall_inlier_ratio = d("reloc_min_wall_inlier_ratio", p.reloc_min_wall_inlier_ratio);
+  p.reloc_min_wall_inliers = i("reloc_min_wall_inliers", p.reloc_min_wall_inliers);
+  p.reloc_max_rmse = d("reloc_max_rmse", p.reloc_max_rmse);
+  p.reloc_sc_max_dist = d("reloc_sc_max_dist", p.reloc_sc_max_dist);
+  p.reloc_ambiguity_margin = d("reloc_ambiguity_margin", p.reloc_ambiguity_margin);
+  p.reloc_confirm_keyframes = i("reloc_confirm_keyframes", p.reloc_confirm_keyframes);
   p.reloc_sc_candidates = i("reloc_sc_candidates", p.reloc_sc_candidates);
   p.reloc_yaw_step_deg = d("reloc_yaw_step_deg", p.reloc_yaw_step_deg);
+  p.local_map_update_enabled = n.declare_parameter<bool>("backend.local_map_update_enabled", p.local_map_update_enabled);
+  p.local_update_radius = d("local_update_radius", p.local_update_radius);
+  p.map_update_min_inlier_ratio = d("map_update_min_inlier_ratio", p.map_update_min_inlier_ratio);
+  p.map_update_max_rmse = d("map_update_max_rmse", p.map_update_max_rmse);
+  p.map_update_save_interval = d("map_update_save_interval", p.map_update_save_interval);
+  p.pgm_slice_z_min = d("pgm_slice_z_min", p.pgm_slice_z_min);
+  p.pgm_slice_z_max = d("pgm_slice_z_max", p.pgm_slice_z_max);
   // [x, y, z, yaw_deg] of the odometry origin in the map; empty = unknown (global relocalization).
   const auto init = n.declare_parameter<std::vector<double>>("backend.initial_pose", std::vector<double>{});
   if (init.size() == 4) {

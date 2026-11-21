@@ -14,12 +14,17 @@ class Cmd {
   static const int saveRoute = 3004;
   static const int deleteRoute = 3005;
   static const int deleteMap = 3006;
+  static const int setInitialPose = 3007;
   static const int gotoPoint = 4001;
   static const int startPatrol = 4002;
   static const int pausePatrol = 4003;
   static const int resumePatrol = 4004;
   static const int stopTask = 4005;
   static const int returnHome = 4006;
+  static const int interactionHeartbeat = 5001;
+  static const int interactionDone = 5002;
+  static const int setLed = 5003;
+  static const int getInteractionStatus = 5004;
   static const int estop = 9001;
   static const int estopRelease = 9002;
 }

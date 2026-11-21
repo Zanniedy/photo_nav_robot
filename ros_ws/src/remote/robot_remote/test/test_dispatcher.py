@@ -46,6 +46,24 @@ class FakeAdapter:
         self.goals = []
         self.goal_cb = None
         self.canceled = 0
+        self.armed_initial_poses = []
+        self.published_initial_poses = []
+        self.seed_polls = 0
+
+    def arm_initial_pose(self, x, y, yaw, z=0.0):
+        self.armed_initial_poses.append((round(x, 4), round(y, 4), round(yaw, 4)))
+
+    def clear_initial_pose(self):
+        self.armed_initial_poses.append(None)
+
+    def publish_initial_pose(self, x, y, yaw, z=0.0):
+        self.published_initial_poses.append((round(x, 4), round(y, 4), round(yaw, 4), round(z, 4)))
+        self.nav_ready = False
+        return True
+
+    def poll_initial_pose_seed(self):
+        self.seed_polls += 1
+        return False
 
     def publish_direct_cmd_vel(self, vx, wz):
         self.direct_cmds.append((round(vx, 3), round(wz, 3)))
@@ -266,3 +284,82 @@ def test_record_set_home_and_goto_by_explicit_map_coordinates(tmp_path):
     go = _call(disp, Cmd.GOTO_POINT, {'x': 3.25, 'y': 1.75, 'yaw': 0.5, 'name': '临时选点'})
     assert go['ok'] is True
     assert adp.goals[-1] == (3.25, 1.75, 0.5)
+
+
+def test_start_nav_arms_home_initial_pose_and_clears_when_no_home_or_stopped(tmp_path):
+    store = MapStore(tmp_path, SliceConfig(resolution=0.1))
+    sup = FakeSupervisor()
+    adp = FakeAdapter()
+    disp = Dispatcher(store, sup, adp, GatewayConfig())
+
+    # 1) Map WITH home point
+    _call(disp, Cmd.START_MAPPING)
+    _call(disp, Cmd.SET_HOME, {'x': -1.25, 'y': 2.5, 'yaw': 0.75})
+    _call(disp, Cmd.SAVE_MAP, {'map_name': 'with_home'})
+
+    # 2) Map WITHOUT home point
+    _call(disp, Cmd.START_MAPPING)
+    _call(disp, Cmd.RECORD_POINT, {'name': 'P1', 'x': 1.0, 'y': 1.0, 'yaw': 0.0})
+    _call(disp, Cmd.SAVE_MAP, {'map_name': 'no_home'})
+
+    ack = _call(disp, Cmd.START_NAV, {'map_name': 'with_home'})
+    assert ack['ok'] is True
+    assert adp.armed_initial_poses[-1] == (-1.25, 2.5, 0.75)
+
+    disp.tick()
+    assert adp.seed_polls >= 1
+
+    _call(disp, Cmd.STOP_NAV)
+    assert adp.armed_initial_poses[-1] is None
+
+    ack2 = _call(disp, Cmd.START_NAV, {'map_name': 'no_home'})
+    assert ack2['ok'] is True
+    assert adp.armed_initial_poses[-1] is None
+
+
+def test_manual_set_initial_pose_uses_keyframe_z_and_emits_sync_events(tmp_path):
+    store = MapStore(tmp_path, SliceConfig(resolution=0.1))
+    sup = FakeSupervisor()
+    adp = FakeAdapter()
+    disp = Dispatcher(store, sup, adp, GatewayConfig())
+
+    _call(disp, Cmd.START_MAPPING)
+    _call(disp, Cmd.RECORD_POINT, {'name': 'P1', 'x': 1.0, 'y': 1.0, 'yaw': 0.0})
+    _call(disp, Cmd.SAVE_MAP, {'map_name': 'drift_map'})
+    # Write a realistic keyframes.txt with z drift at (-20, -25, -1.35)
+    (tmp_path / 'drift_map' / 'keyframes.txt').write_text(
+        '0 1.0 0 0.0 0.0 0.0 0 0 0 1 100\n'
+        '1 2.0 0 -20.0 -25.0 -1.35 0 0 0 1 100\n',
+        encoding='utf-8',
+    )
+    disp.drain_events()
+
+    # Load nav -> RELOCALIZING
+    ack = _call(disp, Cmd.START_NAV, {'map_name': 'drift_map'})
+    assert ack['ok'] is True and disp.state == SysState.RELOCALIZING
+
+    # Can mark points directly on map & teleop while RELOCALIZING, emitting data_synced
+    rec = _call(disp, Cmd.RECORD_POINT, {'name': '远端点', 'x': -19.5, 'y': -24.8, 'yaw': 0.0})
+    assert rec['ok'] is True
+    evs = disp.drain_events()
+    assert any(e.get('event') == 'data_synced' and e.get('map_name') == 'drift_map' for e in evs)
+
+    tele = _call(disp, Cmd.TELEOP_VEL, {'vx': 0.15, 'wz': 0.4}, req_id='t_reloc')
+    assert tele['ok'] is True
+
+    # Manual SET_INITIAL_POSE near (-20, -25) automatically fills z=-1.35 from nearest keyframe
+    init_ack = _call(disp, Cmd.SET_INITIAL_POSE, {'x': -19.8, 'y': -25.1, 'yaw': 2.5})
+    assert init_ack['ok'] is True
+    assert init_ack['data']['z'] == -1.35
+    assert adp.published_initial_poses[-1] == (-19.8, -25.1, 2.5, -1.35)
+    assert disp.state == SysState.RELOCALIZING
+
+    # Once NAV_READY, re-sending SET_INITIAL_POSE resets back to RELOCALIZING
+    adp.nav_ready = True
+    disp.tick()
+    assert disp.state == SysState.NAV_READY
+    reinit = _call(disp, Cmd.SET_INITIAL_POSE, {'x': 0.1, 'y': 0.2, 'yaw': 0.0})
+    assert reinit['ok'] is True
+    assert reinit['data']['z'] == 0.0
+    assert disp.state == SysState.RELOCALIZING
+

@@ -4,6 +4,7 @@ import time
 from typing import Any, Callable
 
 from robot_remote.map_store import MapStore, SliceConfig
+from robot_remote.patrol_greeter import GreetConfig, PatrolGreeter
 from robot_remote.patrol_runner import PatrolRunner, RunnerMode
 from robot_remote.protocol import (
     Cmd,
@@ -26,8 +27,8 @@ def _clamp(val: float, limit: float) -> float:
 
 @dataclass(frozen=True)
 class GatewayConfig:
-    max_vx: float = 0.35
-    max_wz: float = 0.80
+    max_vx: float = 0.28
+    max_wz: float = 0.50
     teleop_timeout_s: float = 0.30
     maps_root: str = '~/max_robot/maps'
     slice_cfg: SliceConfig = field(default_factory=SliceConfig)
@@ -54,6 +55,7 @@ class Dispatcher:
         self._current_map: str | None = None
         self._events: list[dict[str, Any]] = []
         self._last_live_grid_seq: int = -1
+        self._last_nav_pgm_mtime_ns: int | None = None
 
         # 遥控状态与 300ms 看门狗
         self._teleop_active = False
@@ -62,6 +64,14 @@ class Dispatcher:
         self._last_teleop_ts = 0.0
 
         self.runner = PatrolRunner(adapter, self._on_runner_event, lock=self._lock)
+        self.greeter = PatrolGreeter(
+            adapter=adapter,
+            runner=self.runner,
+            cfg=GreetConfig(),
+            on_event=self._on_greeter_event,
+            clock=self._clock,
+            log=lambda msg: print(msg, flush=True),
+        )
 
     @property
     def state(self) -> SysState:
@@ -80,6 +90,10 @@ class Dispatcher:
         with self._lock:
             self._events.append(make_event(event_name, **payload))
             self._sync_nav_state_locked()
+
+    def _on_greeter_event(self, event_name: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            self._events.append(make_event(event_name, **payload))
 
     def _require_state_locked(self, allowed: set[SysState]) -> None:
         if self._state not in allowed:
@@ -114,7 +128,9 @@ class Dispatcher:
             if crashed is not None:
                 group_name, rc = crashed
                 self._stop_teleop_locked()
+                self.greeter.cancel('process_crashed', resume_patrol=False)
                 self.runner.stop('process_crashed')
+                self.adapter.clear_initial_pose()
                 self._current_map = None
                 if not self._estopped:
                     self._set_state_locked(SysState.IDLE)
@@ -131,13 +147,24 @@ class Dispatcher:
                 SysState.RETURNING_HOME,
             ):
                 nav_ready = bool(self.adapter.is_nav_ready())
+                if not nav_ready and self._state == SysState.RELOCALIZING:
+                    self.adapter.poll_initial_pose_seed()
+                if not nav_ready and self.greeter.is_active():
+                    self.greeter.cancel('localization_lost', resume_patrol=False)
                 self.runner.on_localization_changed(nav_ready)
+                self.greeter.tick(
+                    patrol_active=(self.runner.mode == RunnerMode.PATROL and not self._estopped),
+                    nav_ready=(nav_ready and not self._estopped),
+                )
                 self._sync_nav_state_locked()
 
     def _sync_nav_state_locked(self) -> None:
         if self._estopped:
             return
         if self.supervisor.active_group() != 'navigation':
+            return
+        if self.greeter.is_active():
+            self._set_state_locked(SysState.PATROLLING)
             return
         rmode = self.runner.mode
         if rmode == RunnerMode.RETURNING_HOME:
@@ -174,29 +201,57 @@ class Dispatcher:
             self._events.clear()
             return out
 
+    def _read_current_pgm_mtime_ns_locked(self) -> int | None:
+        if not self._current_map:
+            return None
+        try:
+            pgm = self.store.maps_root / self._current_map / 'map.pgm'
+            return pgm.stat().st_mtime_ns if pgm.is_file() else None
+        except OSError:
+            return None
+
     def poll_live_map_frame(self) -> dict[str, Any] | None:
         with self._lock:
-            if self._state != SysState.MAPPING:
-                return None
-            live = self.adapter.get_live_grid()
-            if live is None:
-                return None
-            seq, grid_dict = live
-            if seq == self._last_live_grid_seq:
-                return None
-            self._last_live_grid_seq = seq
-            pts, home_id = self.store.list_draft()
-            return make_map_frame(
-                map_name='_live_mapping',
-                width=grid_dict['width'],
-                height=grid_dict['height'],
-                resolution=grid_dict['resolution'],
-                origin=grid_dict['origin'],
-                data_b64=grid_dict['data_b64'],
-                points=pts,
-                home_point_id=home_id,
-                routes=[],
-            )
+            if self._state == SysState.MAPPING:
+                live = self.adapter.get_live_grid()
+                if live is None:
+                    return None
+                seq, grid_dict = live
+                if seq == self._last_live_grid_seq:
+                    return None
+                self._last_live_grid_seq = seq
+                pts, home_id = self.store.list_draft()
+                return make_map_frame(
+                    map_name='_live_mapping',
+                    width=grid_dict['width'],
+                    height=grid_dict['height'],
+                    resolution=grid_dict['resolution'],
+                    origin=grid_dict['origin'],
+                    data_b64=grid_dict['data_b64'],
+                    points=pts,
+                    home_point_id=home_id,
+                    routes=[],
+                )
+            if (
+                self._current_map
+                and self._state
+                in (
+                    SysState.NAV_READY,
+                    SysState.PATROLLING,
+                    SysState.PATROL_PAUSED,
+                    SysState.RETURNING_HOME,
+                )
+            ):
+                mtime = self._read_current_pgm_mtime_ns_locked()
+                if mtime is not None and mtime != self._last_nav_pgm_mtime_ns:
+                    self._last_nav_pgm_mtime_ns = mtime
+                    try:
+                        return self._bundle_to_map_frame(
+                            self.store.get_map_bundle(self._current_map)
+                        )
+                    except Exception:  # noqa: BLE001
+                        return None
+            return None
 
     def dispatch(
         self,
@@ -256,7 +311,9 @@ class Dispatcher:
 
         if cmd == Cmd.ESTOP:
             self._stop_teleop_locked()
+            self.greeter.cancel('estop', resume_patrol=False)
             self.runner.stop('estop')
+            self.adapter.clear_initial_pose()
             if self.supervisor.active_group() == 'mapping':
                 self.supervisor.stop_active()
             self._estopped = True
@@ -287,6 +344,7 @@ class Dispatcher:
             self._require_state_locked({
                 SysState.IDLE,
                 SysState.MAPPING,
+                SysState.RELOCALIZING,
                 SysState.NAV_READY,
                 SysState.PATROL_PAUSED,
             })
@@ -318,6 +376,7 @@ class Dispatcher:
             self._require_state_locked({
                 SysState.IDLE,
                 SysState.MAPPING,
+                SysState.RELOCALIZING,
                 SysState.NAV_READY,
                 SysState.PATROL_PAUSED,
             })
@@ -328,18 +387,23 @@ class Dispatcher:
             is_home = bool(d.get('is_home', False))
             target_map = str(d.get('map_name') or '').strip()
             if self._state == SysState.MAPPING and not target_map:
-                return self.store.record_draft_point(name, pose[0], pose[1], pose[2], note, is_home)
+                pt = self.store.record_draft_point(name, pose[0], pose[1], pose[2], note, is_home)
+                self._events.append(make_event('data_synced', map_name='_live_mapping', reason='record_point'))
+                return pt
             mname = target_map or (self._current_map or '')
             if not mname:
                 raise CommandError(ErrCode.BAD_REQUEST, '空闲态录点需指定 map_name')
-            return self.store.record_map_point(
+            pt = self.store.record_map_point(
                 mname, name, pose[0], pose[1], pose[2], note, is_home
             )
+            self._events.append(make_event('data_synced', map_name=mname, reason='record_point'))
+            return pt
 
         if cmd == Cmd.DELETE_POINT:
             self._require_state_locked({
                 SysState.IDLE,
                 SysState.MAPPING,
+                SysState.RELOCALIZING,
                 SysState.NAV_READY,
                 SysState.PATROL_PAUSED,
             })
@@ -349,17 +413,20 @@ class Dispatcher:
             target_map = d.get('map_name')
             if self._state == SysState.MAPPING and not target_map:
                 self.store.delete_draft_point(pid)
+                self._events.append(make_event('data_synced', map_name='_live_mapping', reason='delete_point'))
                 return {'deleted': pid}
             mname = str(target_map or self._current_map or '').strip()
             if not mname:
                 raise CommandError(ErrCode.BAD_REQUEST, '请指定 map_name')
             self.store.delete_map_point(mname, pid)
+            self._events.append(make_event('data_synced', map_name=mname, reason='delete_point'))
             return {'deleted': pid}
 
         if cmd == Cmd.SET_HOME:
             self._require_state_locked({
                 SysState.IDLE,
                 SysState.MAPPING,
+                SysState.RELOCALIZING,
                 SysState.NAV_READY,
                 SysState.PATROL_PAUSED,
             })
@@ -371,11 +438,15 @@ class Dispatcher:
             )
             target_map = d.get('map_name')
             if self._state == SysState.MAPPING and not target_map:
-                return self.store.set_draft_home(point_id=pid, pose=pose)
+                res = self.store.set_draft_home(point_id=pid, pose=pose)
+                self._events.append(make_event('data_synced', map_name='_live_mapping', reason='set_home'))
+                return res
             mname = str(target_map or self._current_map or '').strip()
             if not mname:
                 raise CommandError(ErrCode.BAD_REQUEST, '请指定 map_name')
-            return self.store.set_map_home(mname, point_id=pid, pose=pose)
+            res = self.store.set_map_home(mname, point_id=pid, pose=pose)
+            self._events.append(make_event('data_synced', map_name=mname, reason='set_home'))
+            return res
 
         if cmd == Cmd.SAVE_MAP:
             self._require_state_locked({SysState.MAPPING})
@@ -394,6 +465,7 @@ class Dispatcher:
                 raise
             self.supervisor.stop_active()
             self._set_state_locked(SysState.IDLE)
+            self._events.append(make_event('data_synced', map_name=map_name, reason='save_map'))
             return summary
 
         if cmd == Cmd.CANCEL_MAPPING:
@@ -414,8 +486,26 @@ class Dispatcher:
             mdir = self.store.require_valid_nav_map(map_name)
             bundle = self.store.get_map_bundle(map_name)
             self._stop_teleop_locked()
+            home_id = bundle.get('home_point_id')
+            home_pt = next(
+                (
+                    p
+                    for p in bundle.get('points', [])
+                    if (home_id and p.get('id') == home_id) or p.get('is_home')
+                ),
+                None,
+            )
+            if home_pt is not None:
+                hx = float(home_pt['x'])
+                hy = float(home_pt['y'])
+                hyaw = float(home_pt.get('yaw', 0.0))
+                hz = self.store.estimate_map_z(mdir.name, hx, hy)
+                self.adapter.arm_initial_pose(hx, hy, hyaw, z=hz)
+            else:
+                self.adapter.clear_initial_pose()
             self.supervisor.start_navigation(mdir, mdir / 'map.yaml')
             self._current_map = mdir.name
+            self._last_nav_pgm_mtime_ns = self._read_current_pgm_mtime_ns_locked()
             self._set_state_locked(
                 SysState.NAV_READY if self.adapter.is_nav_ready() else SysState.RELOCALIZING
             )
@@ -434,9 +524,12 @@ class Dispatcher:
                 SysState.RETURNING_HOME,
             })
             self._stop_teleop_locked()
+            self.greeter.cancel('stop_nav', resume_patrol=False)
             self.runner.stop('stop_nav')
+            self.adapter.clear_initial_pose()
             self.supervisor.stop_active()
             self._current_map = None
+            self._last_nav_pgm_mtime_ns = None
             self._set_state_locked(SysState.IDLE)
             return {'state': self._state.value}
 
@@ -485,7 +578,9 @@ class Dispatcher:
                 raise CommandError(ErrCode.BAD_REQUEST, 'point_ids 必须是列表')
             loop = bool(d.get('loop', True))
             rid = str(d['route_id']).strip() if d.get('route_id') else None
-            return self.store.save_route(mname, rname, pids, loop=loop, route_id=rid)
+            res = self.store.save_route(mname, rname, pids, loop=loop, route_id=rid)
+            self._events.append(make_event('data_synced', map_name=mname, reason='save_route'))
+            return res
 
         if cmd == Cmd.DELETE_ROUTE:
             mname = str(d.get('map_name') or self._current_map or '').strip()
@@ -493,13 +588,41 @@ class Dispatcher:
             if not mname or not rid:
                 raise CommandError(ErrCode.BAD_REQUEST, '需提供 map_name 与 route_id')
             self.store.delete_route(mname, rid)
+            self._events.append(make_event('data_synced', map_name=mname, reason='delete_route'))
             return {'deleted': rid}
 
         if cmd == Cmd.DELETE_MAP:
             self._require_state_locked({SysState.IDLE})
             mname = validate_identifier(d.get('map_name'), 'map_name')
             self.store.delete_map(mname)
+            self._events.append(make_event('data_synced', map_name=mname, reason='delete_map'))
             return {'deleted': mname}
+
+        if cmd == Cmd.SET_INITIAL_POSE:
+            self._require_state_locked({
+                SysState.RELOCALIZING,
+                SysState.NAV_READY,
+                SysState.PATROL_PAUSED,
+            })
+            x = require_finite_float(d, 'x')
+            y = require_finite_float(d, 'y')
+            yaw = require_finite_float(d, 'yaw') if d.get('yaw') is not None else 0.0
+            self._stop_teleop_locked()
+            if self._state == SysState.PATROL_PAUSED:
+                self.runner.stop('reinitialize')
+            z = self.store.estimate_map_z(self._current_map, x, y)
+            sent = self.adapter.publish_initial_pose(x, y, yaw, z=z)
+            self._set_state_locked(
+                SysState.NAV_READY if self.adapter.is_nav_ready() else SysState.RELOCALIZING
+            )
+            return {
+                'state': self._state.value,
+                'x': round(x, 4),
+                'y': round(y, 4),
+                'z': round(z, 4),
+                'yaw': round(yaw, 4),
+                'published': bool(sent),
+            }
 
         if cmd == Cmd.GOTO_POINT:
             self._require_state_locked({SysState.NAV_READY, SysState.PATROL_PAUSED})
@@ -543,7 +666,11 @@ class Dispatcher:
 
         if cmd == Cmd.PAUSE_PATROL:
             self._require_state_locked({SysState.PATROLLING})
-            snap = self.runner.pause()
+            if self.greeter.is_active():
+                self.greeter.cancel('user_pause', resume_patrol=False)
+                snap = self.runner.snapshot() or {}
+            else:
+                snap = self.runner.pause()
             self._set_state_locked(SysState.PATROL_PAUSED)
             return snap
 
@@ -563,6 +690,7 @@ class Dispatcher:
                 SysState.RETURNING_HOME,
             })
             self._stop_teleop_locked()
+            self.greeter.cancel('stop_task', resume_patrol=False)
             self.runner.stop('stop_task')
             self._set_state_locked(
                 SysState.NAV_READY if self.adapter.is_nav_ready() else SysState.RELOCALIZING
@@ -580,8 +708,47 @@ class Dispatcher:
             assert self._current_map is not None
             home_pt = self.store.get_home_point(self._current_map)
             self._stop_teleop_locked()
+            self.greeter.cancel('return_home', resume_patrol=False)
             snap = self.runner.start_return_home(home_pt)
             self._set_state_locked(SysState.RETURNING_HOME)
             return snap
+
+        if cmd == Cmd.INTERACTION_HEARTBEAT:
+            sid = str(d.get('session_id', '') or '').strip() or None
+            ext = require_finite_float(d, 'extend_s') if d.get('extend_s') is not None else None
+            res = self.greeter.heartbeat_external(session_id=sid, extend_s=ext)
+            if not res.get('accepted'):
+                raise CommandError(ErrCode.INVALID_STATE, str(res.get('reason', '无活动交互会话')))
+            return res
+
+        if cmd == Cmd.INTERACTION_DONE:
+            sid = str(d.get('session_id', '') or '').strip() or None
+            status = str(d.get('status', 'ok') or 'ok').strip()
+            message = str(d.get('message', '') or '').strip()
+            res = self.greeter.complete_external(session_id=sid, status=status, message=message)
+            if not res.get('accepted'):
+                raise CommandError(ErrCode.INVALID_STATE, str(res.get('reason', '无活动交互会话')))
+            self._sync_nav_state_locked()
+            return res
+
+        if cmd == Cmd.SET_LED:
+            mode = str(d.get('mode', 'text') or 'text').strip().lower()
+            if mode == 'eyes':
+                self.adapter.publish_led_eyes()
+                return {'mode': 'eyes'}
+            text = str(d.get('text', '') or '').strip()
+            if not text:
+                raise CommandError(ErrCode.BAD_REQUEST, 'mode=text 时必须提供非空 text')
+            color = d.get('color')
+            if isinstance(color, list) and len(color) == 3:
+                rgb = [max(0, min(255, int(c))) for c in color]
+                import json
+                self.adapter.publish_led_text(json.dumps({'text': text, 'color': rgb}, ensure_ascii=False))
+                return {'mode': 'text', 'text': text, 'color': rgb}
+            self.adapter.publish_led_text(text)
+            return {'mode': 'text', 'text': text}
+
+        if cmd == Cmd.GET_INTERACTION_STATUS:
+            return self.greeter.snapshot()
 
         raise CommandError(ErrCode.UNKNOWN_CMD, f'未处理的命令码: {int(cmd)}')

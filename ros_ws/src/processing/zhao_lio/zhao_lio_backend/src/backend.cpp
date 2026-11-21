@@ -1,6 +1,8 @@
 #include "zhao_lio_backend/backend.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cstdarg>
 #include <cmath>
 #include <cstdint>
@@ -9,6 +11,8 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "zhao_lio/io.h"
 #include "zhao_lio_backend/chi2.h"
@@ -22,9 +26,241 @@ struct Backend::Keyframe {
   int session = 0;
   Pose T_odom = Pose::Identity();
   Pose T_map = Pose::Identity();
-  std::vector<Eigen::Vector3f> cloud;  // body frame
+  std::vector<Eigen::Vector3f> cloud;        // body frame (0.25m for ICP & ScanContext)
+  std::vector<Eigen::Vector3f> dense_cloud;  // body frame (0.05m transient buffer for local PCD/PGM update)
   Eigen::Vector3d up_body = Eigen::Vector3d::UnitZ();  // gravity up in the body frame (front-end estimate)
   ScanContext sc;
+};
+
+struct Backend::LocalMapUpdater {
+  static constexpr float kLeaf3d = 0.10f;
+  static constexpr int64_t kOff3d = int64_t(1) << 20;
+  static constexpr uint64_t kMask3d = (uint64_t(1) << 21) - 1;
+
+  struct VoxEntry {
+    Eigen::Vector3f pt = Eigen::Vector3f::Zero();
+    int8_t score = 0;
+    bool in_prior = false;
+  };
+
+  std::filesystem::path map_dir;
+  std::unordered_map<uint64_t, VoxEntry> voxels_3d;
+  bool dirty_3d = false;
+  int cleared_3d_since_rebuild = 0;
+
+  bool has_pgm = false;
+  std::filesystem::path pgm_path;
+  int pgm_w = 0;
+  int pgm_h = 0;
+  double pgm_res = 0.05;
+  double pgm_ox = 0.0;
+  double pgm_oy = 0.0;
+  std::vector<int8_t> pgm_lo;
+  std::vector<uint8_t> pgm_known;
+  bool dirty_pgm = false;
+
+  std::chrono::steady_clock::time_point last_save_tp = std::chrono::steady_clock::now();
+
+  static uint64_t key3d(int64_t ix, int64_t iy, int64_t iz) {
+    return ((static_cast<uint64_t>(ix + kOff3d) & kMask3d) << 42) |
+           ((static_cast<uint64_t>(iy + kOff3d) & kMask3d) << 21) |
+           (static_cast<uint64_t>(iz + kOff3d) & kMask3d);
+  }
+
+  static uint64_t key3d_pt(const Eigen::Vector3f& p) {
+    constexpr float inv = 1.0f / kLeaf3d;
+    return key3d(static_cast<int64_t>(std::floor(p.x() * inv)),
+                 static_cast<int64_t>(std::floor(p.y() * inv)),
+                 static_cast<int64_t>(std::floor(p.z() * inv)));
+  }
+
+  static uint64_t key2d(int32_t ix, int32_t iy) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(ix)) << 32) |
+           static_cast<uint64_t>(static_cast<uint32_t>(iy));
+  }
+
+  void init_3d(const std::vector<Eigen::Vector3f>& initial_pts) {
+    voxels_3d.clear();
+    const std::vector<Eigen::Vector3f> filtered = voxel_filter(initial_pts, kLeaf3d);
+    voxels_3d.reserve(filtered.size() * 2 + 1024);
+    for (const auto& p : filtered) {
+      voxels_3d[key3d_pt(p)] = VoxEntry{p, 5, true};
+    }
+    dirty_3d = false;
+    cleared_3d_since_rebuild = 0;
+  }
+
+  bool try_load_pgm(const std::filesystem::path& dir) {
+    has_pgm = false;
+    const auto yaml_file = dir / "map.yaml";
+    if (!std::filesystem::is_regular_file(yaml_file)) return false;
+    std::ifstream yf(yaml_file);
+    if (!yf) return false;
+
+    std::string image_rel = "map.pgm";
+    double res = 0.05;
+    std::vector<double> origin_vals;
+    bool reading_origin_list = false;
+    std::string line;
+    while (std::getline(yf, line)) {
+      const auto hash_pos = line.find('#');
+      if (hash_pos != std::string::npos) line.erase(hash_pos);
+      auto trim = [](std::string s) {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+        return s;
+      };
+      std::string t = trim(line);
+      if (t.empty()) continue;
+      if (reading_origin_list && t[0] == '-') {
+        std::string num_str = trim(t.substr(1));
+        try { origin_vals.push_back(std::stod(num_str)); } catch (...) {}
+        if (origin_vals.size() >= 3) reading_origin_list = false;
+        continue;
+      }
+      reading_origin_list = false;
+      const auto colon = t.find(':');
+      if (colon == std::string::npos) continue;
+      const std::string key = trim(t.substr(0, colon));
+      std::string val = trim(t.substr(colon + 1));
+      if (key == "image" && !val.empty()) {
+        if ((val.front() == '"' && val.back() == '"') || (val.front() == '\'' && val.back() == '\'')) {
+          val = val.substr(1, val.size() - 2);
+        }
+        image_rel = val;
+      } else if (key == "resolution" && !val.empty()) {
+        try { res = std::stod(val); } catch (...) {}
+      } else if (key == "origin") {
+        if (val.empty()) {
+          reading_origin_list = true;
+        } else {
+          for (char& c : val) {
+            if (c == '[' || c == ']' || c == ',') c = ' ';
+          }
+          std::istringstream os(val);
+          double v = 0.0;
+          while (os >> v) origin_vals.push_back(v);
+        }
+      }
+    }
+    if (res <= 1e-4 || origin_vals.size() < 2) return false;
+
+    const auto ppath = dir / image_rel;
+    std::ifstream pf(ppath, std::ios::binary);
+    if (!pf) return false;
+    std::vector<char> raw((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+    std::size_t idx = 0;
+    std::vector<std::string> tokens;
+    while (tokens.size() < 4 && idx < raw.size()) {
+      while (idx < raw.size() && std::isspace(static_cast<unsigned char>(raw[idx]))) ++idx;
+      if (idx < raw.size() && raw[idx] == '#') {
+        while (idx < raw.size() && raw[idx] != '\n') ++idx;
+        continue;
+      }
+      const std::size_t start = idx;
+      while (idx < raw.size() && !std::isspace(static_cast<unsigned char>(raw[idx]))) ++idx;
+      if (start < idx) tokens.emplace_back(raw.data() + start, idx - start);
+    }
+    if (tokens.size() < 4 || tokens[0] != "P5") return false;
+    const int w = std::stoi(tokens[1]);
+    const int h = std::stoi(tokens[2]);
+    if (w <= 0 || h <= 0) return false;
+    ++idx;  // single whitespace delimiter after maxval
+    const std::size_t expected = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    if (idx + expected > raw.size()) return false;
+
+    pgm_path = ppath;
+    pgm_w = w;
+    pgm_h = h;
+    pgm_res = res;
+    pgm_ox = origin_vals[0];
+    pgm_oy = origin_vals[1];
+    pgm_lo.assign(expected, 0);
+    pgm_known.assign(expected, 0);
+
+    const auto* bytes = reinterpret_cast<const uint8_t*>(raw.data() + idx);
+    for (int row = 0; row < h; ++row) {
+      const int img_row = h - 1 - row;
+      for (int col = 0; col < w; ++col) {
+        const uint8_t px = bytes[static_cast<std::size_t>(img_row) * w + col];
+        const std::size_t k = static_cast<std::size_t>(row) * w + col;
+        if (px <= 90) {
+          pgm_lo[k] = 5;
+          pgm_known[k] = 1;
+        } else if (px >= 230) {
+          pgm_lo[k] = -2;
+          pgm_known[k] = 1;
+        }
+      }
+    }
+    has_pgm = true;
+    dirty_pgm = false;
+    return true;
+  }
+
+  std::vector<Eigen::Vector3f> export_confirmed_3d() const {
+    std::vector<Eigen::Vector3f> out;
+    out.reserve(voxels_3d.size());
+    for (const auto& kv : voxels_3d) {
+      if (kv.second.score >= 3) out.push_back(kv.second.pt);
+    }
+    return out;
+  }
+
+  bool flush_to_disk(double save_interval_s, bool force) {
+    if (!dirty_3d && !dirty_pgm) return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && save_interval_s > 0.0) {
+      const double elapsed = std::chrono::duration<double>(now - last_save_tp).count();
+      if (elapsed < save_interval_s) return false;
+    }
+    bool wrote_any = false;
+    if (dirty_3d && !map_dir.empty()) {
+      const auto tmp_pcd = map_dir / ".map.pcd.tmp";
+      const auto dst_pcd = map_dir / "map.pcd";
+      if (zhao_lio::write_pcd(tmp_pcd.string(), export_confirmed_3d())) {
+        std::error_code ec;
+        std::filesystem::rename(tmp_pcd, dst_pcd, ec);
+        if (!ec) {
+          dirty_3d = false;
+          wrote_any = true;
+        }
+      }
+    }
+    if (dirty_pgm && has_pgm && !pgm_path.empty()) {
+      const auto tmp_pgm = pgm_path.parent_path() / (".tmp_" + pgm_path.filename().string());
+      std::ofstream out(tmp_pgm, std::ios::binary);
+      if (out) {
+        out << "P5\n" << pgm_w << ' ' << pgm_h << "\n255\n";
+        std::vector<uint8_t> img(static_cast<std::size_t>(pgm_w) * pgm_h, 205);
+        for (int row = 0; row < pgm_h; ++row) {
+          const int img_row = pgm_h - 1 - row;
+          for (int col = 0; col < pgm_w; ++col) {
+            const std::size_t k = static_cast<std::size_t>(row) * pgm_w + col;
+            if (!pgm_known[k]) {
+              img[static_cast<std::size_t>(img_row) * pgm_w + col] = 205;
+            } else if (pgm_lo[k] >= 3) {
+              img[static_cast<std::size_t>(img_row) * pgm_w + col] = 0;
+            } else {
+              img[static_cast<std::size_t>(img_row) * pgm_w + col] = 254;
+            }
+          }
+        }
+        out.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
+        out.close();
+        if (out) {
+          std::error_code ec;
+          std::filesystem::rename(tmp_pgm, pgm_path, ec);
+          if (!ec) {
+            dirty_pgm = false;
+            wrote_any = true;
+          }
+        }
+      }
+    }
+    if (wrote_any) last_save_tp = now;
+    return wrote_any;
+  }
 };
 
 namespace {
@@ -65,7 +301,7 @@ double rot_angle(const Pose& T) { return so3_log(T.linear()).norm(); }
 
 std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
 std::string fmt(const char* f, ...) {
-  char buf[512];
+  char buf[1024];
   va_list ap;
   va_start(ap, f);
   std::vsnprintf(buf, sizeof(buf), f, ap);
@@ -75,8 +311,14 @@ std::string fmt(const char* f, ...) {
 
 }  // namespace
 
-Backend::Backend(const BackendParams& p) : p_(p), sc_db_(p.sc) {}
-Backend::~Backend() = default;
+Backend::Backend(const BackendParams& p) : p_(p), sc_db_(p.sc), manual_pose_pending_(p.has_initial_pose) {}
+Backend::~Backend() { flush_local_map_updates(true); }
+
+void Backend::flush_local_map_updates(bool force) {
+  if (map_updater_ && map_updater_->flush_to_disk(p_.map_update_save_interval, force)) {
+    log("[局部地图更新] 已将最新局部三维点云 (map.pcd) 与二维栅格 (map.pgm) 原子落盘");
+  }
+}
 
 void Backend::set_initial_pose(const Pose& T_map_odom) {
   T_map_odom_ = normalized(T_map_odom);
@@ -87,17 +329,20 @@ void Backend::set_initial_pose(const Pose& T_map_odom) {
   reloc_failures_ = 0;
   waiting_reset_ = false;
   ever_trusted_ = false;
-  log("manual initial pose accepted; retrying localization");
+  first_kf_pending_ = true;
+  manual_pose_pending_ = true;
+  auto_reloc_streak_ = 0;
+  log("[重定位] 已接收外部初始位姿种子 (/initialpose 或 Home 点)，正在结合实时三维点云进行精配准校验...");
 }
 
 void Backend::log(const std::string& msg) const {
   if (log_cb_) log_cb_(msg);
-  else std::fprintf(stderr, "[backend] %s\n", msg.c_str());
+  else std::fprintf(stderr, "[三维定位后端] %s\n", msg.c_str());
 }
 
 void Backend::set_state(State s, const std::string& why) {
   if (s == state_) return;
-  log(fmt("%s -> %s: %s", to_string(state_), to_string(s), why.c_str()));
+  log(fmt("[状态切换] %s -> %s：%s", to_string(state_), to_string(s), why.c_str()));
   state_ = s;
 }
 
@@ -109,11 +354,12 @@ BackendOutput Backend::push(double time, const Pose& T_odom_body, const std::vec
     if (session_ >= 0) {
       // Bridge the new odometry frame assuming the robot did not move during the restart.
       T_map_odom_ = last_T_map_body_ * T_odom_body.inverse();
-      if (state_ != State::kInitializing) set_state(State::kLost, "front end restarted");
+      if (state_ != State::kInitializing) set_state(State::kLost, "前端里程计会话重启");
     }
     session_ = session;
     waiting_reset_ = false;
     first_kf_pending_ = true;
+    auto_reloc_streak_ = 0;
     recent_.clear();
     last_time_ = -1.0;
   }
@@ -121,7 +367,7 @@ BackendOutput Backend::push(double time, const Pose& T_odom_body, const std::vec
   if (!waiting_reset_ && last_time_ > 0 && time > last_time_) {
     const double v = (T_odom_body.translation() - last_T_odom_body_.translation()).norm() / (time - last_time_);
     if (v > p_.max_speed) {
-      set_state(State::kLost, fmt("odometry speed %.1f m/s, front end diverged", v));
+      set_state(State::kLost, fmt("前端里程计速度异常 (%.1f m/s)，判定发散并触发重置", v));
       waiting_reset_ = true;
       ++stats_.frontend_resets;
       if (reset_cb_) reset_cb_();
@@ -160,6 +406,11 @@ BackendOutput Backend::push(double time, const Pose& T_odom_body, const std::vec
 bool Backend::is_keyframe(double time, const Pose& T_odom_body, int session) const {
   if (kfs_.empty() || kfs_.back()->session != session) return true;
   const Keyframe& last = *kfs_.back();
+  if ((state_ == State::kInitializing || state_ == State::kLost) &&
+      static_cast<int>(recent_.size()) >= p_.kf_accum_frames &&
+      time - last.time >= std::min(p_.kf_time, 1.0)) {
+    return true;
+  }
   const Pose d = last.T_odom.inverse() * T_odom_body;
   const double dist = d.translation().norm();
   if (dist >= p_.kf_dist) return true;
@@ -181,6 +432,9 @@ void Backend::make_keyframe(double time, const Pose& T_odom_body, int session, c
     merged.insert(merged.end(), b.begin(), b.end());
   }
   kf->cloud = voxel_filter(merged, p_.kf_voxel);
+  if (p_.mode == Mode::kLocalization && p_.local_map_update_enabled) {
+    kf->dense_cloud = voxel_filter(merged, 0.05f);
+  }
   kf->up_body = (T_odom_body.linear().transpose() * up_odom).normalized();
   Pose level = Pose::Identity();
   level.linear() = leveling(kf->up_body);
@@ -191,6 +445,8 @@ void Backend::make_keyframe(double time, const Pose& T_odom_body, int session, c
   Keyframe& cur = *kfs_.back();
   if (p_.mode == Mode::kMapping) handle_mapping(cur, new_session);
   else handle_localization(cur, new_session);
+  cur.dense_cloud.clear();
+  cur.dense_cloud.shrink_to_fit();
   recent_.clear();
 }
 
@@ -246,7 +502,7 @@ void Backend::handle_mapping(Keyframe& kf, bool new_session) {
     add_odometry_factor(*kfs_[kf.id - 1], kf);
   } else if (kf.id == 0) {
     graph_.add_prior(kf.id, kf.T_map, sqrt_info_from_sigmas(Vec6::Constant(1e-4)));
-    set_state(State::kNormal, "mapping started");
+    set_state(State::kNormal, "三维建图已启动");
   } else {
     // New odometry session: only a weak prior until a loop closure ties it to the old map.
     Vec6 s;
@@ -302,7 +558,7 @@ bool Backend::try_loop(Keyframe& kf) {
             c, kf.id, inn.nis, inn.dof, r.inlier_ratio, r.rmse, (r.T.translation() - kf.T_map.translation()).norm(),
             r.rank, z.translation().x(), z.translation().y(), z.translation().z(), zq.x(), zq.y(), zq.z(), zq.w(),
             kfs_[c]->time, kf.time));
-    if (state_ == State::kLost) set_state(State::kNormal, "loop closed to the existing map");
+    if (state_ == State::kLost) set_state(State::kNormal, "回环闭合至已有地图");
     return true;
   }
   return false;
@@ -318,67 +574,171 @@ void Backend::anchor_at(Keyframe& kf, const Pose& T_map_body, const SqrtInfo& L)
   T_map_odom_ = normalized(T_map_body * kf.T_odom.inverse());
   conflicts_ = 0;
   reloc_failures_ = 0;
+  manual_pose_pending_ = false;
+  auto_reloc_streak_ = 0;
 }
 
 bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
   const std::vector<Eigen::Vector3f> src = registration_source(kf);
   std::vector<Pose> inits;
-  if (use_prediction) {
+  const bool local_manual_seed = use_prediction && manual_pose_pending_;
+  double best_sc_dist = 1.0;
+
+  if (local_manual_seed) {
+    // 人工 /initialpose 或地图 Home 点已给出明确朝向，仅在 +-45° 局部搜索精化
     const Pose base = T_map_odom_ * kf.T_odom;
-    const int steps = std::max(1, static_cast<int>(std::lround(360.0 / p_.reloc_yaw_step_deg)));
-    for (int k = 0; k < steps; ++k) {
-      const double off = (k % 2 ? 1 : -1) * ((k + 1) / 2) * 2 * M_PI / steps;
+    for (double deg : {0.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0}) {
       Pose T = base;
-      T.linear() = rot_z(off) * base.linear();
+      T.linear() = rot_z(deg * M_PI / 180.0) * base.linear();
       inits.push_back(T);
     }
+  } else {
+    if (use_prediction) {
+      const Pose base = T_map_odom_ * kf.T_odom;
+      const int steps = std::max(1, static_cast<int>(std::lround(360.0 / p_.reloc_yaw_step_deg)));
+      for (int k = 0; k < steps; ++k) {
+        const double off = (k % 2 ? 1 : -1) * ((k + 1) / 2) * 2 * M_PI / steps;
+        Pose T = base;
+        T.linear() = rot_z(off) * base.linear();
+        inits.push_back(T);
+      }
+    }
+    if (auto_reloc_streak_ > 0) {
+      // 二次确认阶段：优先加入上一帧通过验证推算出的预测位姿
+      inits.push_back(pending_auto_T_map_odom_ * kf.T_odom);
+    }
+    const auto sc_matches = sc_db_.query_k(kf.sc, p_.reloc_sc_candidates, [](int) { return true; });
+    for (const ScMatch& m : sc_matches) {
+      if (m.distance < best_sc_dist) best_sc_dist = m.distance;
+      if (m.distance <= p_.reloc_sc_max_dist) {
+        inits.push_back(leveled_pose_from_sc(map_kf_poses_[m.index], map_kf_up_[m.index], m.yaw, kf));
+      }
+    }
   }
-  for (const ScMatch& m : sc_db_.query_k(kf.sc, p_.reloc_sc_candidates, [](int) { return true; }))
-    inits.push_back(leveled_pose_from_sc(map_kf_poses_[m.index], map_kf_up_[m.index], m.yaw, kf));
-  if (inits.empty()) return false;
 
+  if (inits.empty()) {
+    auto_reloc_streak_ = 0;
+    log(fmt("[重定位] 关键帧 %d 全局描述子检索未达标：最佳 ScanContext 距离=%.3f (要求<=%.3f)，继续采样等待...",
+            kf.id, best_sc_dist, p_.reloc_sc_max_dist));
+    return false;
+  }
+
+  auto score_of = [](const RegistrationResult& r) {
+    return 0.5 * r.inlier_ratio + 0.5 * r.map_overlap_ratio;
+  };
+
+  const double rmse_limit = local_manual_seed ? p_.max_rmse : p_.reloc_max_rmse;
   RegistrationResult best, second;
+  RegistrationResult raw_best;
   for (const Pose& init : inits) {
     const RegistrationResult r = register_scan(*prior_map_, src, init, p_.reg, true);
-    if (!r.converged || r.rank < 6 || r.rmse > p_.max_rmse) continue;
-    if (r.inlier_ratio > best.inlier_ratio) {
+    if (r.converged && score_of(r) > score_of(raw_best)) raw_best = r;
+    if (!r.converged || r.rank < 6 || r.rmse > rmse_limit) continue;
+    if (score_of(r) > score_of(best)) {
       const bool same = (r.T.translation() - best.T.translation()).norm() < 1.0 &&
                         rot_angle(best.T.inverse() * r.T) < 0.2;
       if (!same && best.converged) second = best;
       best = r;
-    } else if (r.inlier_ratio > second.inlier_ratio) {
+    } else if (score_of(r) > score_of(second)) {
       const bool same = (r.T.translation() - best.T.translation()).norm() < 1.0 &&
                         rot_angle(best.T.inverse() * r.T) < 0.2;
       if (!same) second = r;
     }
   }
-  if (!best.converged || best.inlier_ratio < p_.reloc_min_inlier_ratio) {
-    log(fmt("relocalization failed at kf %d (t %.3f): best inliers %.2f over %zu hypotheses, (%.2f, %.2f, %.2f) yaw %.1f",
-            kf.id, kf.time, best.inlier_ratio, inits.size(), best.T.translation().x(), best.T.translation().y(),
-            best.T.translation().z(), yaw_of(best.T.linear()) * 180 / M_PI));
+
+  const double min_inliers = local_manual_seed ? p_.min_inlier_ratio : p_.reloc_min_inlier_ratio;
+  const double min_overlap = local_manual_seed ? p_.manual_min_map_overlap : p_.reloc_min_map_overlap;
+  const double min_wall_ratio = local_manual_seed ? std::min(0.08, p_.reloc_min_wall_inlier_ratio)
+                                                  : p_.reloc_min_wall_inlier_ratio;
+  const int min_wall_pts = local_manual_seed ? std::min(35, p_.reloc_min_wall_inliers) : p_.reloc_min_wall_inliers;
+
+  const bool seed_dist_ok =
+      !local_manual_seed ||
+      (best.T.translation() - (T_map_odom_ * kf.T_odom).translation()).head<2>().norm() <= 2.5;
+
+  const bool quality_ok = best.converged && best.rank >= 6 && seed_dist_ok && best.inlier_ratio >= min_inliers &&
+                          best.map_overlap_ratio >= min_overlap && best.wall_inlier_ratio >= min_wall_ratio &&
+                          best.wall_inliers >= min_wall_pts && best.rmse <= rmse_limit;
+
+  if (!quality_ok) {
+    const RegistrationResult& diag = best.converged ? best : raw_best;
+    if (local_manual_seed) {
+      manual_pose_pending_ = false;
+      p_.has_initial_pose = false;
+      log(fmt("[重定位] 关键帧 %d (人工/Home初值) 局部校验未达标（重合率=%.2f, 内点率=%.2f, 立面=%d点），"
+              "立即自动回退全局描述子检索...",
+              kf.id, diag.map_overlap_ratio, diag.inlier_ratio, diag.wall_inliers));
+      return relocalize(kf, false);
+    }
+    auto_reloc_streak_ = 0;
+    log(fmt("[重定位] 关键帧 %d (%s) 三维几何校验未通过（共评估 %zu 个候选）："
+            "地图重合率=%.2f(需>=%.2f), 总内点率=%.2f(需>=%.2f), 立面内点=%.2f/%d点(需>=%.2f/%d点), "
+            "RMSE=%.3fm(需<=%.3fm), 可观自由度=%d/6, 最佳候选=(%.2f, %.2f, %.2f) 航向=%.1f°",
+            kf.id, "自动全局", inits.size(), diag.map_overlap_ratio, min_overlap,
+            diag.inlier_ratio, min_inliers, diag.wall_inlier_ratio, diag.wall_inliers, min_wall_ratio, min_wall_pts,
+            diag.rmse, rmse_limit, diag.rank, diag.T.translation().x(), diag.T.translation().y(),
+            diag.T.translation().z(), yaw_of(diag.T.linear()) * 180.0 / M_PI));
     return false;
   }
-  if (second.converged && second.inlier_ratio > best.inlier_ratio - 0.05) {
-    log(fmt("relocalization ambiguous at kf %d: %.2f vs %.2f", kf.id, best.inlier_ratio, second.inlier_ratio));
+
+  if (!local_manual_seed && second.converged &&
+      score_of(second) > score_of(best) - p_.reloc_ambiguity_margin) {
+    auto_reloc_streak_ = 0;
+    log(fmt("[重定位] 关键帧 %d 检测到走廊/相似结构歧义，拒绝盲目通过：最优综合得分=%.2f vs 次优=%.2f "
+            "(最优重合率=%.2f, 内点率=%.2f)",
+            kf.id, score_of(best), score_of(second), best.map_overlap_ratio, best.inlier_ratio));
     return false;
   }
+
+  // 自动全局重定位（无人工初值且尚未建立可信跟踪）：强制要求多关键帧时间一致性确认
+  const int required_confirm = (!local_manual_seed && !ever_trusted_) ? std::max(1, p_.reloc_confirm_keyframes) : 1;
+  if (required_confirm > 1) {
+    const Pose cand_T_map_odom = normalized(best.T * kf.T_odom.inverse());
+    if (auto_reloc_streak_ > 0) {
+      const double pos_diff = (cand_T_map_odom.translation() - pending_auto_T_map_odom_.translation()).norm();
+      const double rot_diff = rot_angle(pending_auto_T_map_odom_.inverse() * cand_T_map_odom);
+      if (pos_diff <= 0.30 && rot_diff <= 6.0 * M_PI / 180.0) {
+        ++auto_reloc_streak_;
+      } else {
+        log(fmt("[重定位] 关键帧 %d 全局候选与上一帧不一致 (位移差=%.2fm, 角度差=%.1f°)，重新累计确认 (1/%d)",
+                kf.id, pos_diff, rot_diff * 180.0 / M_PI, required_confirm));
+        pending_auto_T_map_odom_ = cand_T_map_odom;
+        auto_reloc_streak_ = 1;
+      }
+    } else {
+      pending_auto_T_map_odom_ = cand_T_map_odom;
+      auto_reloc_streak_ = 1;
+    }
+
+    if (auto_reloc_streak_ < required_confirm) {
+      log(fmt("[重定位] 关键帧 %d 初次全局匹配达标 (%d/%d)，等待下一关键帧二次验证："
+              "候选位置=(%.2f, %.2f, %.2f) 航向=%.1f°, 地图重合率=%.2f, 总内点率=%.2f, 立面内点率=%.2f, RMSE=%.3fm",
+              kf.id, auto_reloc_streak_, required_confirm, best.T.translation().x(), best.T.translation().y(),
+              best.T.translation().z(), yaw_of(best.T.linear()) * 180.0 / M_PI, best.map_overlap_ratio,
+              best.inlier_ratio, best.wall_inlier_ratio, best.rmse));
+      return false;
+    }
+  }
+
   anchor_at(kf, best.T, best.sqrt_info);
   ++stats_.relocalizations;
-  log(fmt("relocalized at kf %d (t %.3f): inliers %.2f, rmse %.3f, (%.2f, %.2f, %.2f) yaw %.1f", kf.id, kf.time,
-          best.inlier_ratio, best.rmse, best.T.translation().x(), best.T.translation().y(), best.T.translation().z(),
-          yaw_of(best.T.linear()) * 180 / M_PI));
+  log(fmt("[重定位] 三维重定位通过！模式=%s, 关键帧=%d, 位置=(%.2f, %.2f, %.2f), 航向=%.1f°, "
+          "地图重合率=%.2f, 总内点率=%.2f, 立面内点率=%.2f(%d点), RMSE=%.3fm",
+          local_manual_seed ? "人工/Home精配准" : "高门槛自动全局确认", kf.id, best.T.translation().x(),
+          best.T.translation().y(), best.T.translation().z(), yaw_of(best.T.linear()) * 180.0 / M_PI,
+          best.map_overlap_ratio, best.inlier_ratio, best.wall_inlier_ratio, best.wall_inliers, best.rmse));
   return true;
 }
 
 void Backend::handle_localization(Keyframe& kf, bool new_session) {
   if (!prior_map_) {
-    if (state_ == State::kInitializing && kf.id == 0) log("localization mode without a prior map");
+    if (state_ == State::kInitializing && kf.id == 0) log("[重定位] 错误：当前处于定位模式，但未加载三维先验地图！");
     return;
   }
   if (state_ == State::kInitializing || state_ == State::kLost) {
     const bool use_pred = state_ == State::kLost ? ever_trusted_ : p_.has_initial_pose;
-    if (state_ == State::kInitializing && p_.has_initial_pose && kf.id == 0) T_map_odom_ = p_.initial_pose;
-    if (relocalize(kf, use_pred)) set_state(State::kNormal, "relocalized");
+    if (state_ == State::kInitializing && p_.has_initial_pose && manual_pose_pending_) T_map_odom_ = p_.initial_pose;
+    if (relocalize(kf, use_pred)) set_state(State::kNormal, "三维重定位校验通过");
     return;
   }
 
@@ -390,9 +750,9 @@ void Backend::handle_localization(Keyframe& kf, bool new_session) {
 
   if (state_ == State::kSuspect) {
     if (relocalize(kf, true)) {
-      set_state(State::kNormal, "relocalized");
+      set_state(State::kNormal, "可疑状态重定位恢复成功");
     } else if (++reloc_failures_ >= p_.suspect_to_lost) {
-      set_state(State::kLost, "relocalization keeps failing, restarting the front end");
+      set_state(State::kLost, "连续重定位失败，判定定位丢失并重置前端里程计");
       graph_.clear();
       waiting_reset_ = true;
       ++stats_.frontend_resets;
@@ -405,39 +765,229 @@ void Backend::handle_localization(Keyframe& kf, bool new_session) {
   ++stats_.map_tried;
   const RegistrationResult r = register_scan(*prior_map_, registration_source(kf), kf.T_map, p_.reg, false);
   bool conflict = false;
+  bool accepted_good_obs = false;
   if (!r.converged || r.rank == 0 || r.inlier_ratio < p_.min_inlier_ratio || r.rmse > p_.max_rmse) {
     ++stats_.map_rejected_quality;
-    // So few inliers that the prediction no longer overlaps the map.
-    conflict = r.inlier_ratio < 0.5 * p_.min_inlier_ratio && r.num_points > 500;
+    conflict = (r.inlier_ratio < 0.5 * p_.min_inlier_ratio || r.map_overlap_ratio < 0.45) && r.num_points > 500;
   } else {
     const Innovation inn = graph_.innovation_prior(kf.id, r.T, r.sqrt_info);
     if (inn.valid && inn.nis <= chi2_quantile(inn.dof, p_.nis_prob)) {
       graph_.add_prior(kf.id, r.T, r.sqrt_info, p_.huber);
       ++stats_.map_accepted;
       conflicts_ = 0;
-      set_state(State::kNormal, "observation accepted");
+      set_state(State::kNormal, "点云与地图匹配正常");
+      accepted_good_obs = (r.rank >= 6 && r.inlier_ratio >= p_.map_update_min_inlier_ratio &&
+                           r.rmse <= p_.map_update_max_rmse);
     } else {
       ++stats_.map_rejected_nis;
       conflict = true;
-      log(fmt("map factor at kf %d rejected: NIS %.1f/%d, inliers %.2f", kf.id, inn.nis, inn.dof, r.inlier_ratio));
+      log(fmt("[定位跟踪] 关键帧 %d 地图观测因子被拒绝：NIS=%.1f/%d, 总内点率=%.2f, 地图重合率=%.2f",
+              kf.id, inn.nis, inn.dof, r.inlier_ratio, r.map_overlap_ratio));
     }
   }
   if (conflict) {
     ++conflicts_;
     if (conflicts_ >= p_.degraded_to_suspect) {
-      set_state(State::kSuspect, fmt("%d conflicting observations", conflicts_));
+      set_state(State::kSuspect, fmt("连续 %d 帧观测与地图冲突，进入可疑核验状态", conflicts_));
       reloc_failures_ = 0;
     } else {
-      set_state(State::kObsDegraded, "observation conflicts with prediction");
+      set_state(State::kObsDegraded, "当前点云观测与地图预测存在局部冲突");
     }
   }
   optimize_and_update();
+  if (p_.local_map_update_enabled && ever_trusted_ && state_ == State::kNormal && conflicts_ == 0 &&
+      accepted_good_obs && map_updater_) {
+    update_local_map(kf);
+  }
   while (static_cast<int>(graph_.size()) > p_.window) {
     const int oldest = graph_.ids().front();
     graph_.marginalize_oldest();
     kfs_[oldest]->cloud.clear();
     kfs_[oldest]->cloud.shrink_to_fit();
   }
+}
+
+void Backend::update_local_map(Keyframe& kf) {
+  const auto& body_pts = kf.dense_cloud.empty() ? kf.cloud : kf.dense_cloud;
+  if (!map_updater_ || body_pts.empty()) return;
+  auto& up = *map_updater_;
+  const Eigen::Vector3d origin = kf.T_map.translation();
+  const double rx = origin.x(), ry = origin.y(), rz = origin.z();
+  const double max_r = p_.local_update_radius;
+  const double z_low = rz + p_.pgm_slice_z_min;
+  const double z_high = rz + p_.pgm_slice_z_max;
+
+  // 仅使用 zhao_lio 去畸变/滤波并与地图紧耦合优化后的三维点云
+  const std::vector<Eigen::Vector3f> w_pts = transform(body_pts, kf.T_map);
+
+  struct HitAcc {
+    Eigen::Vector3f sum = Eigen::Vector3f::Zero();
+    int count = 0;
+  };
+  std::unordered_map<uint64_t, HitAcc> hits_3d;
+  std::unordered_set<uint64_t> halo_cols_10cm;
+  std::unordered_set<uint64_t> free_cols_10cm;
+
+  std::unordered_set<std::size_t> hit_cells_pgm;
+  std::unordered_set<std::size_t> halo_cells_pgm;
+  std::unordered_set<std::size_t> free_cells_pgm;
+
+  constexpr float inv10 = 1.0f / LocalMapUpdater::kLeaf3d;
+
+  // 第 1 遍：统计近距离新增障碍体素 + 建立立面碰撞保护光环（杜绝擦除真实墙面/桌角）
+  for (const auto& p : w_pts) {
+    const double dx = p.x() - rx;
+    const double dy = p.y() - ry;
+    const double dz_rel = p.z() - rz;
+    const double dist_2d = std::hypot(dx, dy);
+    const double dist_3d = std::sqrt(dx * dx + dy * dy + dz_rel * dz_rel);
+    if (dist_3d < 0.32) continue;
+
+    if (dist_2d <= max_r) {
+      auto& h = hits_3d[LocalMapUpdater::key3d_pt(p)];
+      h.sum += p;
+      ++h.count;
+    }
+
+    if (p.z() >= z_low && p.z() <= z_high) {
+      const int32_t cx10 = static_cast<int32_t>(std::floor(p.x() * inv10));
+      const int32_t cy10 = static_cast<int32_t>(std::floor(p.y() * inv10));
+      for (int32_t ox = -1; ox <= 1; ++ox) {
+        for (int32_t oy = -1; oy <= 1; ++oy) {
+          halo_cols_10cm.insert(LocalMapUpdater::key2d(cx10 + ox, cy10 + oy));
+        }
+      }
+      if (up.has_pgm) {
+        const int col = static_cast<int>(std::floor((p.x() - up.pgm_ox) / up.pgm_res));
+        const int row = static_cast<int>(std::floor((p.y() - up.pgm_oy) / up.pgm_res));
+        if (col >= 0 && col < up.pgm_w && row >= 0 && row < up.pgm_h) {
+          if (dist_2d <= max_r) {
+            hit_cells_pgm.insert(static_cast<std::size_t>(row) * up.pgm_w + col);
+          }
+          for (int dr = -1; dr <= 1; ++dr) {
+            for (int dc = -1; dc <= 1; ++dc) {
+              const int nr = row + dr, nc = col + dc;
+              if (nr >= 0 && nr < up.pgm_h && nc >= 0 && nc < up.pgm_w) {
+                halo_cells_pgm.insert(static_cast<std::size_t>(nr) * up.pgm_w + nc);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 第 2 遍：沿障碍高度带的自由射线追踪穿透空间（用于清除已搬走的旧障碍）
+  for (const auto& p : w_pts) {
+    if (p.z() < z_low || p.z() > z_high) continue;
+    const double dx = p.x() - rx;
+    const double dy = p.y() - ry;
+    const double len = std::hypot(dx, dy);
+    if (len < 0.55) continue;
+    const double clear_end = std::min(len - 0.20, max_r);
+    if (clear_end <= 0.32) continue;
+    const double ux = dx / len;
+    const double uy = dy / len;
+    for (double d = 0.32; d <= clear_end; d += 0.04) {
+      const double sx = rx + ux * d;
+      const double sy = ry + uy * d;
+      const int32_t cx10 = static_cast<int32_t>(std::floor(sx * inv10));
+      const int32_t cy10 = static_cast<int32_t>(std::floor(sy * inv10));
+      const uint64_t k10 = LocalMapUpdater::key2d(cx10, cy10);
+      if (halo_cols_10cm.find(k10) == halo_cols_10cm.end()) {
+        free_cols_10cm.insert(k10);
+      }
+      if (up.has_pgm) {
+        const int col = static_cast<int>(std::floor((sx - up.pgm_ox) / up.pgm_res));
+        const int row = static_cast<int>(std::floor((sy - up.pgm_oy) / up.pgm_res));
+        if (col >= 0 && col < up.pgm_w && row >= 0 && row < up.pgm_h) {
+          const std::size_t kpgm = static_cast<std::size_t>(row) * up.pgm_w + col;
+          if (halo_cells_pgm.find(kpgm) == halo_cells_pgm.end()) {
+            free_cells_pgm.insert(kpgm);
+          }
+        }
+      }
+    }
+  }
+
+  // 更新 3D 体素置信度（需连续 >=2 个良好关键帧一致命中才确认写入 map.pcd / prior_map_，过滤动态行人）
+  std::vector<Eigen::Vector3f> newly_confirmed_3d;
+  for (const auto& kv : hits_3d) {
+    const Eigen::Vector3f mean_pt = kv.second.sum / static_cast<float>(kv.second.count);
+    auto it = up.voxels_3d.find(kv.first);
+    if (it == up.voxels_3d.end()) {
+      up.voxels_3d.emplace(kv.first, LocalMapUpdater::VoxEntry{mean_pt, 2, false});
+    } else {
+      auto& vox = it->second;
+      vox.pt = 0.8f * vox.pt + 0.2f * mean_pt;
+      vox.score = (vox.score <= 0) ? 2 : static_cast<int8_t>(std::min(10, vox.score + 2));
+      if (vox.score >= 3 && !vox.in_prior) {
+        vox.in_prior = true;
+        newly_confirmed_3d.push_back(vox.pt);
+        up.dirty_3d = true;
+      }
+    }
+  }
+
+  if (!free_cols_10cm.empty()) {
+    const int64_t min_ix = static_cast<int64_t>(std::floor((rx - max_r) * inv10));
+    const int64_t max_ix = static_cast<int64_t>(std::floor((rx + max_r) * inv10));
+    const int64_t min_iy = static_cast<int64_t>(std::floor((ry - max_r) * inv10));
+    const int64_t max_iy = static_cast<int64_t>(std::floor((ry + max_r) * inv10));
+    const int64_t min_iz = static_cast<int64_t>(std::floor(z_low * inv10));
+    const int64_t max_iz = static_cast<int64_t>(std::floor(z_high * inv10));
+
+    for (const uint64_t col_key : free_cols_10cm) {
+      const int32_t cx = static_cast<int32_t>(col_key >> 32);
+      const int32_t cy = static_cast<int32_t>(col_key & 0xFFFFFFFFu);
+      if (cx < min_ix || cx > max_ix || cy < min_iy || cy > max_iy) continue;
+      for (int64_t cz = min_iz; cz <= max_iz; ++cz) {
+        const uint64_t vk = LocalMapUpdater::key3d(cx, cy, cz);
+        auto it = up.voxels_3d.find(vk);
+        if (it == up.voxels_3d.end()) continue;
+        const bool was_confirmed = it->second.score >= 3;
+        it->second.score = static_cast<int8_t>(it->second.score - 2);
+        if (was_confirmed && it->second.score < 3) {
+          up.dirty_3d = true;
+          ++up.cleared_3d_since_rebuild;
+        }
+        if (it->second.score <= 0) {
+          up.voxels_3d.erase(it);
+        }
+      }
+    }
+  }
+
+  if (!newly_confirmed_3d.empty() && prior_map_) {
+    prior_map_->insert(newly_confirmed_3d);
+  }
+  if (up.cleared_3d_since_rebuild >= 250 && prior_map_) {
+    const auto refreshed = up.export_confirmed_3d();
+    if (refreshed.size() >= 200) {
+      prior_map_->build(refreshed);
+      up.cleared_3d_since_rebuild = 0;
+    }
+  }
+
+  // 更新 2D map.pgm 栅格置信度
+  if (up.has_pgm) {
+    for (const std::size_t idx : hit_cells_pgm) {
+      const bool was_occ = up.pgm_known[idx] && up.pgm_lo[idx] >= 3;
+      up.pgm_known[idx] = 1;
+      up.pgm_lo[idx] = (up.pgm_lo[idx] <= 0) ? 2 : static_cast<int8_t>(std::min(8, up.pgm_lo[idx] + 2));
+      const bool now_occ = up.pgm_lo[idx] >= 3;
+      if (was_occ != now_occ) up.dirty_pgm = true;
+    }
+    for (const std::size_t idx : free_cells_pgm) {
+      const uint8_t prev_px = !up.pgm_known[idx] ? 205 : (up.pgm_lo[idx] >= 3 ? 0 : 254);
+      up.pgm_known[idx] = 1;
+      up.pgm_lo[idx] = static_cast<int8_t>(std::max(-4, up.pgm_lo[idx] - 2));
+      const uint8_t next_px = up.pgm_lo[idx] >= 3 ? 0 : 254;
+      if (prev_px != next_px) up.dirty_pgm = true;
+    }
+  }
+
+  flush_local_map_updates(false);
 }
 
 // ---------------------------------------------------------------- map package and results
@@ -476,6 +1026,7 @@ bool Backend::load_map(const std::string& path, std::string* error) {
   map_kf_poses_.clear();
   map_kf_up_.clear();
   sc_db_.clear();
+  map_updater_.reset();
   if (fs::is_directory(path)) {
     std::ifstream kf_file(fs::path(path) / "keyframes.txt");
     std::ifstream cloud_file(fs::path(path) / "clouds.bin", std::ios::binary);
@@ -504,13 +1055,27 @@ bool Backend::load_map(const std::string& path, std::string* error) {
       const std::vector<Eigen::Vector3f> w = transform(cloud, T);
       pts.insert(pts.end(), w.begin(), w.end());
     }
+    // 优先使用已包含历史局部更新的 map.pcd 构建三维匹配地图，下次启动直接感知新环境布局
+    const fs::path pcd_file = fs::path(path) / "map.pcd";
+    if (fs::is_regular_file(pcd_file)) {
+      std::vector<Eigen::Vector3f> pcd_pts;
+      if (read_pcd(pcd_file.string(), pcd_pts, nullptr) && !pcd_pts.empty()) {
+        pts = std::move(pcd_pts);
+      }
+    }
+    if (p_.mode == Mode::kLocalization && p_.local_map_update_enabled && !pts.empty()) {
+      map_updater_ = std::make_unique<LocalMapUpdater>();
+      map_updater_->map_dir = fs::path(path);
+      map_updater_->init_3d(pts);
+      map_updater_->try_load_pgm(fs::path(path));
+    }
   } else if (!read_pcd(path, pts, error)) {
     return false;
   }
   if (pts.empty()) { if (error) *error = path + ": empty map"; return false; }
   prior_map_ = std::make_unique<TargetMap>(p_.reg);
   prior_map_->build(pts);
-  log(fmt("prior map: %zu points, %zu relocalization keyframes", pts.size(), sc_db_.size()));
+  log(fmt("[重定位] 已加载三维先验地图：共 %zu 个三维点，%zu 个重定位关键帧描述子", pts.size(), sc_db_.size()));
   return true;
 }
 

@@ -184,7 +184,7 @@ class WsConnection:
                 pass
 
 
-HttpHandler = Callable[[str, str, str, asyncio.StreamWriter], Awaitable[bool]]
+HttpHandler = Callable[..., Awaitable[bool]]
 
 
 class WsServer:
@@ -255,7 +255,16 @@ class WsServer:
                     else str(peer_raw or 'unknown')
                 )
                 if self._http_handler is not None:
-                    handled = await self._http_handler(method, req_path, peer_str, writer)
+                    content_len = 0
+                    try:
+                        content_len = max(0, min(self._max_size, int(headers.get('content-length', '0'))))
+                    except ValueError:
+                        content_len = 0
+                    body = await asyncio.wait_for(reader.readexactly(content_len), timeout=5.0) if content_len > 0 else b''
+                    try:
+                        handled = await self._http_handler(method, req_path, peer_str, writer, body)
+                    except TypeError:
+                        handled = await self._http_handler(method, req_path, peer_str, writer)
                     if handled:
                         return
                 writer.write(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')

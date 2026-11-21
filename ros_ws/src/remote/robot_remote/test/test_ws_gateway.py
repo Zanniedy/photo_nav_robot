@@ -174,3 +174,62 @@ def test_gateway_logs_connections_commands_and_serves_ota_apk(tmp_path):
     assert '遥控' in joined
     assert '客户端已断开' in joined
     assert 'OTA' in joined
+
+
+def test_ws_and_http_external_interaction_interface(tmp_path):
+    import urllib.request
+
+    async def _run():
+        store = MapStore(tmp_path / 'maps', SliceConfig(resolution=0.1))
+        sup = MockSupervisor()
+        adp = MockAdapter(sup)
+        disp = Dispatcher(store, sup, adp, GatewayConfig(maps_root=str(tmp_path / 'maps')))
+        server = GatewayServer(disp, host='127.0.0.1', port=0)
+        await server.start()
+        port = server.bound_port
+        try:
+            # 模拟机器人刚完成打招呼进入 waiting_external 状态
+            disp.greeter.state = 'waiting_external'
+            disp.greeter.session_id = 'int_test1234'
+            disp.greeter._deadline_t = disp._clock() + 30.0
+            disp.greeter._paused_patrol = False
+
+            async with ws_connect(f'ws://127.0.0.1:{port}') as ws:
+                await _recv_until(ws, lambda m: m.get('type') == 'status')
+                # WS 5004 查询交互状态
+                ack_st = await _send_cmd(ws, Cmd.GET_INTERACTION_STATUS, 'st1')
+                assert ack_st['ok'] is True
+                assert ack_st['data']['session_id'] == 'int_test1234'
+                # WS 5003 更新 LED
+                ack_led = await _send_cmd(ws, Cmd.SET_LED, 'led1', {'mode': 'text', 'text': '3 2 1', 'color': [0, 255, 128]})
+                assert ack_led['ok'] is True
+                # WS 5001 心跳续期
+                ack_hb = await _send_cmd(ws, Cmd.INTERACTION_HEARTBEAT, 'hb1', {'session_id': 'int_test1234', 'extend_s': 45.0})
+                assert ack_hb['ok'] is True
+                assert ack_hb['data']['remaining_timeout_s'] > 30.0
+
+            # 同端口 HTTP GET /api/v1/interaction/status 与 POST /api/v1/interaction/done
+            loop = asyncio.get_running_loop()
+
+            def _http_flow():
+                with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/v1/interaction/status', timeout=3) as r:
+                    st = json.loads(r.read().decode('utf-8'))
+                req = urllib.request.Request(
+                    f'http://127.0.0.1:{port}/api/v1/interaction/done',
+                    data=json.dumps({'session_id': 'int_test1234', 'status': 'ok', 'message': 'photo_ok'}).encode('utf-8'),
+                    headers={'Content-Type': 'application/json'},
+                    method='POST',
+                )
+                with urllib.request.urlopen(req, timeout=3) as r:
+                    done = json.loads(r.read().decode('utf-8'))
+                return st, done
+
+            st, done = await loop.run_in_executor(None, _http_flow)
+            assert st['ok'] is True and st['data']['state'] == 'waiting_external'
+            assert done['ok'] is True and done['data']['state'] == 'idle'
+            assert disp.greeter.state == 'idle'
+        finally:
+            await server.stop()
+            adp.close()
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=8.0))

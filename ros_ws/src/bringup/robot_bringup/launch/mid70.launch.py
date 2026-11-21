@@ -11,12 +11,12 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 def launch_nodes(context):
     config = LaunchConfiguration('input_config').perform(context)
-    start_lidar = LaunchConfiguration('start_lidar').perform(context).lower() == 'true'
-    start_bridge = LaunchConfiguration('start_bridge').perform(context).lower() == 'true'
-    start_remote = LaunchConfiguration('start_remote').perform(context).lower() == 'true'
-    drive_cmd_vel = LaunchConfiguration('drive_cmd_vel').perform(context)
-    cmd_wz_closed_loop = LaunchConfiguration('cmd_wz_closed_loop')
-    cmd_vx_adapt = LaunchConfiguration('cmd_vx_adapt')
+    start_lidar = LaunchConfiguration('start_lidar', default='false').perform(context).lower() == 'true'
+    start_bridge = LaunchConfiguration('start_bridge', default='false').perform(context).lower() == 'true'
+    start_remote = LaunchConfiguration('start_remote', default='true').perform(context).lower() == 'true'
+    drive_cmd_vel = LaunchConfiguration('drive_cmd_vel', default='/mid70/disabled_cmd_vel').perform(context)
+    cmd_wz_closed_loop = LaunchConfiguration('cmd_wz_closed_loop', default='true')
+    cmd_vx_adapt = LaunchConfiguration('cmd_vx_adapt', default='true')
     nodes = []
     if start_lidar:
         driver_config = os.path.expanduser(LaunchConfiguration('driver_config').perform(context))

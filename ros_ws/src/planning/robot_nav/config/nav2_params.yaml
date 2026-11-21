@@ -320,7 +320,7 @@ global_costmap:
       robot_base_frame: base_footprint
       use_sim_time: False
       transform_tolerance: 0.5
-      robot_radius: 0.28
+      robot_radius: 0.25
       resolution: 0.05
       track_unknown_space: true
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
@@ -344,7 +344,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
-        inflation_radius: 0.55
+        inflation_radius: 0.45
       always_send_full_costmap: True
 
 map_server:
@@ -367,7 +367,7 @@ planner_server:
     planner_plugins: ["GridBased"]
     GridBased:
       plugin: "nav2_navfn_planner/NavfnPlanner"
-      tolerance: 0.5
+      tolerance: 0.8
       use_astar: false
       allow_unknown: true
 

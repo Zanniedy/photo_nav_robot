@@ -118,3 +118,54 @@ def test_routes_home_switching_and_delete_cascade(tmp_path):
     assert store.get_map_bundle('m1')['routes'] == []
     store.delete_map('m1')
     assert store.list_maps() == []
+
+
+def test_slope_aware_projection_filters_drifted_ceiling_and_upgrades_existing_map(tmp_path):
+    store = MapStore(tmp_path, SliceConfig(ground_z=0.0, z_min=0.18, z_max=1.40, resolution=0.10))
+    staging = store.reset_staging()
+    # Keyframe 0 at origin (z=0.0), Keyframe 1 at (-8.5, -18.3, z=-1.55) simulating 20m LIO z-drift
+    kf_text = (
+        '# id time session x y z qx qy qz qw num_points\n'
+        '0 100.0 0 0.0 0.0 0.0 0 0 0 1 100\n'
+        '1 120.0 0 -8.50 -18.30 -1.55 0 0 0 1 100\n'
+    )
+    (staging / 'keyframes.txt').write_text(kf_text, encoding='utf-8')
+    (staging / 'clouds.bin').write_bytes(b'\x00\x01')
+    _write_binary_pcd(staging / 'map.pcd', [
+        (0.0, 0.0, 0.60),          # real obstacle near KF0 (z_rel = +0.60) -> occupied (100)
+        (-8.50, -18.30, -1.52),    # floor at KF1 (z_rel = +0.03) -> filtered out
+        (-8.50, -18.30, 1.15),     # 2.70m ceiling at KF1 (global z=1.15, but z_rel=+2.70!) -> filtered out!
+        (-8.50, -17.00, -0.80),    # real wall near KF1 (z_rel = +0.75) -> occupied (100)
+    ])
+    store.finalize_staging_map('floor_slope')
+
+    bundle = store.get_map_bundle('floor_slope')
+    cells = decode_grid_zlib_b64(bundle['data_b64'], bundle['width'], bundle['height'])
+    ox, oy, res = bundle['origin']['x'], bundle['origin']['y'], bundle['resolution']
+
+    def cell_at(wx, wy):
+        c = int(np.floor((wx - ox) / res + 1e-9))
+        r = int(np.floor((wy - oy) / res + 1e-9))
+        return int(cells[r, c])
+
+    assert cell_at(0.0, 0.0) == 100
+    assert cell_at(-8.50, -17.00) == 100
+    # Waypoint 2 at (-8.50, -18.30) must NOT be blocked by the z=1.15m drifted ceiling!
+    assert cell_at(-8.50, -18.30) != 100
+
+    # Also verify legacy map without .slope_aware_v1 marker is auto-repaired on require_valid_nav_map
+    mdir = tmp_path / 'floor_slope'
+    marker = mdir / '.slope_aware_v1'
+    assert marker.is_file()
+    marker.unlink()
+    # Corrupt map.pgm so (-8.50, -18.30) is occupied, then require_valid_nav_map repairs it once
+    bad_cells = np.full_like(cells, 100)
+    from robot_remote.map_store import write_pgm_and_yaml
+    write_pgm_and_yaml(mdir, bad_cells, res, ox, oy, 0.0)
+    store.require_valid_nav_map('floor_slope')
+    assert marker.is_file()
+    repaired = store.get_map_bundle('floor_slope')
+    rcells = decode_grid_zlib_b64(repaired['data_b64'], repaired['width'], repaired['height'])
+    c2 = int(np.floor((-8.50 - repaired['origin']['x']) / repaired['resolution']))
+    r2 = int(np.floor((-18.30 - repaired['origin']['y']) / repaired['resolution']))
+    assert int(rcells[r2, c2]) != 100

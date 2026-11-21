@@ -17,6 +17,7 @@ setup(
         'console_scripts': [
             'remote_node = robot_remote.node:main',
             'mobile_gateway = robot_remote.gateway_node:main',
+            'save_map_cli = robot_remote.save_map_cli:main',
         ],
     },
 )
