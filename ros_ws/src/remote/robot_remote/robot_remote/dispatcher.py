@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+import math
 import threading
 import time
 from typing import Any, Callable
@@ -60,6 +61,9 @@ class Dispatcher:
         self._last_nav_pgm_mtime_ns: int | None = None
         self._last_path_seq: int = -1
         self._last_path_non_empty: bool = False
+        self._track_mode: bool = True
+        self._track_recording: bool = False
+        self._track_record_pts: list[list[float]] = []
 
         # 遥控状态与 300ms 看门狗
         self._teleop_active = False
@@ -132,6 +136,8 @@ class Dispatcher:
             if crashed is not None:
                 group_name, rc = crashed
                 self._stop_teleop_locked()
+                self._track_recording = False
+                self._track_record_pts.clear()
                 self.greeter.cancel('process_crashed', resume_patrol=False)
                 self.runner.stop('process_crashed')
                 self.adapter.clear_initial_pose()
@@ -160,6 +166,16 @@ class Dispatcher:
                     patrol_active=(self.runner.mode == RunnerMode.PATROL and not self._estopped),
                     nav_ready=(nav_ready and not self._estopped),
                 )
+                if self._track_recording and nav_ready and not self._estopped:
+                    pose = self.adapter.get_pose()
+                    if pose is not None:
+                        px, py = round(float(pose[0]), 3), round(float(pose[1]), 3)
+                        if not self._track_record_pts or math.hypot(
+                            px - self._track_record_pts[-1][0],
+                            py - self._track_record_pts[-1][1],
+                        ) >= 0.40:
+                            if len(self._track_record_pts) < 1000:
+                                self._track_record_pts.append([px, py])
                 self._sync_nav_state_locked()
 
     def _sync_nav_state_locked(self) -> None:
@@ -197,6 +213,9 @@ class Dispatcher:
                 localized=localized,
                 estopped=self._estopped,
                 task=self.runner.snapshot(),
+                track_mode=self._track_mode,
+                track_recording=self._track_recording,
+                track_record_points=self._track_record_pts[-120:] if self._track_recording else [],
             )
 
     def diagnostics_frame(self) -> dict[str, Any]:
@@ -358,6 +377,7 @@ class Dispatcher:
             points=bundle['points'],
             home_point_id=bundle['home_point_id'],
             routes=bundle['routes'],
+            track=bundle.get('track'),
         )
 
     def _handle_locked(self, env: RequestEnvelope, client_id: str) -> dict[str, Any]:
@@ -567,6 +587,13 @@ class Dispatcher:
             self.supervisor.start_navigation(mdir, mdir / 'map.yaml')
             self._current_map = mdir.name
             self._last_nav_pgm_mtime_ns = self._read_current_pgm_mtime_ns_locked()
+            self._track_recording = False
+            self._track_record_pts.clear()
+            track_cfg = bundle.get('track') or {}
+            self._track_mode = bool(track_cfg.get('enabled', True))
+            pub_mode = getattr(self.adapter, 'publish_track_mode', None)
+            if callable(pub_mode):
+                pub_mode(self._track_mode)
             self._set_state_locked(
                 SysState.NAV_READY if self.adapter.is_nav_ready() else SysState.RELOCALIZING
             )
@@ -585,6 +612,8 @@ class Dispatcher:
                 SysState.RETURNING_HOME,
             })
             self._stop_teleop_locked()
+            self._track_recording = False
+            self._track_record_pts.clear()
             self.greeter.cancel('stop_nav', resume_patrol=False)
             self.runner.stop('stop_nav')
             self.adapter.clear_initial_pose()
@@ -684,6 +713,134 @@ class Dispatcher:
                 'yaw': round(yaw, 4),
                 'published': bool(sent),
             }
+
+        if cmd == Cmd.SAVE_TRACK:
+            mname = str(d.get('map_name') or self._current_map or '').strip()
+            if not mname:
+                raise CommandError(ErrCode.BAD_REQUEST, '请指定 map_name')
+            nodes = d.get('nodes')
+            edges = d.get('edges')
+            if not isinstance(nodes, list) or not isinstance(edges, list):
+                raise CommandError(ErrCode.BAD_REQUEST, 'nodes 与 edges 必须是列表')
+            enabled_arg = d.get('enabled') if isinstance(d.get('enabled'), bool) else None
+            corridor_arg = (
+                require_finite_float(d, 'corridor_half_width')
+                if d.get('corridor_half_width') is not None
+                else None
+            )
+            track = self.store.save_track(
+                mname, nodes, edges, enabled=enabled_arg, corridor_half_width=corridor_arg
+            )
+            if mname == self._current_map:
+                self._track_mode = bool(track['enabled'])
+                pub_mode = getattr(self.adapter, 'publish_track_mode', None)
+                if callable(pub_mode):
+                    pub_mode(self._track_mode)
+                pub_reload = getattr(self.adapter, 'publish_tracks_reload', None)
+                if callable(pub_reload):
+                    pub_reload()
+            self._events.append(make_event('data_synced', map_name=mname, reason='save_track'))
+            return {'map_name': mname, 'track': track}
+
+        if cmd == Cmd.AUTO_GEN_TRACK:
+            mname = str(d.get('map_name') or self._current_map or '').strip()
+            if not mname:
+                raise CommandError(ErrCode.BAD_REQUEST, '请指定 map_name')
+            spacing = (
+                require_finite_float(d, 'spacing') if d.get('spacing') is not None else 0.75
+            )
+            loop_dist = (
+                require_finite_float(d, 'loop_connect_dist')
+                if d.get('loop_connect_dist') is not None
+                else 1.40
+            )
+            track = self.store.auto_generate_track(
+                mname, spacing=spacing, loop_connect_dist=loop_dist
+            )
+            if mname == self._current_map:
+                self._track_mode = bool(track['enabled'])
+                pub_mode = getattr(self.adapter, 'publish_track_mode', None)
+                if callable(pub_mode):
+                    pub_mode(self._track_mode)
+                pub_reload = getattr(self.adapter, 'publish_tracks_reload', None)
+                if callable(pub_reload):
+                    pub_reload()
+            self._events.append(make_event('data_synced', map_name=mname, reason='auto_gen_track'))
+            return {'map_name': mname, 'track': track}
+
+        if cmd == Cmd.SET_TRACK_MODE:
+            if not isinstance(d.get('enabled'), bool):
+                raise CommandError(ErrCode.BAD_REQUEST, 'enabled 必须是布尔值')
+            enabled = bool(d['enabled'])
+            corridor_arg = (
+                require_finite_float(d, 'corridor_half_width')
+                if d.get('corridor_half_width') is not None
+                else None
+            )
+            mname = str(d.get('map_name') or self._current_map or '').strip()
+            track = None
+            if mname:
+                track = self.store.set_track_mode(
+                    mname, enabled, corridor_half_width=corridor_arg
+                )
+            self._track_mode = enabled
+            pub_mode = getattr(self.adapter, 'publish_track_mode', None)
+            if callable(pub_mode):
+                pub_mode(self._track_mode)
+            if corridor_arg is not None:
+                pub_reload = getattr(self.adapter, 'publish_tracks_reload', None)
+                if callable(pub_reload):
+                    pub_reload()
+            if mname:
+                self._events.append(make_event('data_synced', map_name=mname, reason='set_track_mode'))
+            return {'enabled': self._track_mode, 'track': track}
+
+        if cmd == Cmd.START_TRACK_RECORD:
+            self._require_state_locked({SysState.NAV_READY, SysState.PATROL_PAUSED})
+            if not self.adapter.is_nav_ready():
+                raise CommandError(ErrCode.LOCALIZATION_LOST, '3D 重定位未就绪，无法录轨')
+            if not self._current_map:
+                raise CommandError(ErrCode.BAD_REQUEST, '当前无活动地图')
+            pose = self.adapter.get_pose()
+            self._track_record_pts = (
+                [[round(float(pose[0]), 3), round(float(pose[1]), 3)]]
+                if pose is not None
+                else []
+            )
+            self._track_recording = True
+            return {
+                'recording': True,
+                'point_count': len(self._track_record_pts),
+            }
+
+        if cmd == Cmd.STOP_TRACK_RECORD:
+            save = bool(d.get('save', True))
+            replace = bool(d.get('replace', False))
+            pts = list(self._track_record_pts)
+            self._track_recording = False
+            self._track_record_pts.clear()
+            if not save:
+                return {'recording': False, 'saved': False, 'point_count': len(pts)}
+            mname = str(d.get('map_name') or self._current_map or '').strip()
+            if not mname:
+                raise CommandError(ErrCode.BAD_REQUEST, '当前无活动地图')
+            # 收尾时把当前位姿也补进末尾点
+            pose = self.adapter.get_pose()
+            if pose is not None:
+                px, py = round(float(pose[0]), 3), round(float(pose[1]), 3)
+                if not pts or math.hypot(px - pts[-1][0], py - pts[-1][1]) >= 0.15:
+                    pts.append([px, py])
+            track = self.store.merge_recorded_track(mname, pts, replace=replace)
+            if mname == self._current_map:
+                self._track_mode = bool(track['enabled'])
+                pub_mode = getattr(self.adapter, 'publish_track_mode', None)
+                if callable(pub_mode):
+                    pub_mode(self._track_mode)
+                pub_reload = getattr(self.adapter, 'publish_tracks_reload', None)
+                if callable(pub_reload):
+                    pub_reload()
+            self._events.append(make_event('data_synced', map_name=mname, reason='record_track'))
+            return {'recording': False, 'saved': True, 'track': track}
 
         if cmd == Cmd.GOTO_POINT:
             self._require_state_locked({SysState.NAV_READY, SysState.PATROL_PAUSED})

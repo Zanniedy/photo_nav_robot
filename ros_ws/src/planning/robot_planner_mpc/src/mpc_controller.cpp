@@ -259,10 +259,10 @@ MpcOutput DifferentialMpcController::solve(const CubicTrajectory& traj,
     v_out *= std::max(0.25, std::cos(abs_eyaw));
   }
 
-  // 小偏差柔和航向死区：当横向误差 < 8cm、航向误差 < 6.3° 且所需角速度较小时归零，
-  // 防止为微小定位噪声反复触发底盘行进转向硬件门槛导致左右摆头画龙
-  if (std::abs(e0.y()) < 0.08 && abs_eyaw < 0.11 &&
-      std::abs(r0.omega) < 0.08 && std::abs(w_out) < 0.13) {
+  // 小偏差柔和航向死区：仅当横向误差 < 6cm、航向误差 < 5° 且所需角速度极小时归零，
+  // 横向偏差超过 6cm 时绝不吞掉转向指令，防止直线慢漂偏离轨迹
+  if (std::abs(e0.y()) < 0.06 && abs_eyaw < 0.09 &&
+      std::abs(r0.omega) < 0.06 && std::abs(w_out) < 0.08) {
     w_out = 0.0;
   }
   out.v_cmd = v_out;

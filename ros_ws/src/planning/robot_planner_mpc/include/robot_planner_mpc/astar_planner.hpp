@@ -23,6 +23,8 @@ struct AStarConfig {
   RobotFootprint footprint = RobotFootprint::fromCircle(0.30);
   double static_obstacle_penalty = 80.0;
   double esdf_proximity_weight = 4.5;
+  double track_corridor_half_width = 0.75; // 轨道模式允许左右小幅绕障的最大半宽 (m)
+  double track_attraction_weight = 18.0;   // 轨道强吸附势场权重（自由时死贴轨道中心，遇障可绕回）
   double local_horizon_m = 6.5;
   double segment_length_m = 0.65;
   int max_segments = 12;
@@ -54,7 +56,8 @@ public:
                    const Eigen::Vector2d& start,
                    const Eigen::Vector2d& goal,
                    bool allow_tight_margin = false,
-                   double start_yaw = std::numeric_limits<double>::quiet_NaN()) const;
+                   double start_yaw = std::numeric_limits<double>::quiet_NaN(),
+                   const std::vector<Eigen::Vector2d>* track_guide = nullptr) const;
 
 private:
   RobotFootprint effectiveFootprint() const;
@@ -65,17 +68,20 @@ private:
                         const Eigen::Vector2d& goal,
                         double margin,
                         double start_yaw,
+                        const std::vector<Eigen::Vector2d>* track_guide,
                         std::vector<Eigen::Vector2d>& out_raw,
                         std::vector<double>& out_yaws) const;
 
   bool isLineLocallyFree(const GridEsdfMap& map,
                          const Eigen::Vector2d& a,
                          const Eigen::Vector2d& b,
-                         double margin) const;
+                         double margin,
+                         const std::vector<Eigen::Vector2d>* track_guide = nullptr) const;
 
   std::vector<Eigen::Vector2d> pruneAndResample(const GridEsdfMap& map,
                                                 const std::vector<Eigen::Vector2d>& raw,
                                                 double margin,
+                                                const std::vector<Eigen::Vector2d>* track_guide,
                                                 bool& reaches_final_goal) const;
 
   AStarConfig cfg_;

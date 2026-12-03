@@ -658,11 +658,21 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
 
   Pose manual_base = Pose::Identity();
   if (local_manual_seed) {
-    // 人工 /initialpose 或地图 Home 点：统一按当前重力做水平对齐，避免前端瞬时倾角污染初值
+    // 人工 /initialpose 或地图 Home 点：统一按当前重力做水平对齐，并按最近先验关键帧自动补齐楼层高程 Z
     if (has_manual_body_pose_) {
       manual_base = Pose::Identity();
       manual_base.translation() = manual_T_map_body_.translation();
       manual_base.linear() = rot_z(yaw_of(manual_T_map_body_.linear())) * leveling(kf.up_body);
+      if (!map_kf_poses_.empty()) {
+        double best_d2 = 64.0;  // 8m 内匹配最近楼层关键帧高程，抵抗大场景地图微倾导致的 Z 偏移
+        for (const auto& mp : map_kf_poses_) {
+          const double d2 = (mp.translation() - manual_base.translation()).head<2>().squaredNorm();
+          if (d2 < best_d2) {
+            best_d2 = d2;
+            manual_base.translation().z() = mp.translation().z();
+          }
+        }
+      }
     } else {
       const Pose raw = T_map_odom_ * kf.T_odom;
       manual_base = Pose::Identity();
@@ -716,7 +726,7 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
     if (local_manual_seed) {
       const double dxy = (T.translation() - manual_base.translation()).head<2>().norm();
       const double dz = std::abs(T.translation().z() - manual_base.translation().z());
-      if (dxy > 1.8 || dz > 0.65) return false;
+      if (dxy > 2.0 || dz > 0.80) return false;
     } else if (!map_kf_poses_.empty()) {
       const double z = T.translation().z();
       if (z < map_z_min - 0.8 || z > map_z_max + 0.8) return false;
@@ -743,9 +753,11 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
     }
   }
 
-  const double min_inliers = local_manual_seed ? std::max(p_.min_inlier_ratio, 0.32) : p_.reloc_min_inlier_ratio;
+  // 玻璃/栏杆区域非平面点占比高，导致纯 PCA 平面内点率常在 0.20~0.28，但三维地图重合率高达 0.80~0.91；
+  // 人工种子以高重合率 + 足够立面约束 + 低 RMSE + 低倾角为主判据，不再误杀栏杆/玻璃区域
+  const double min_inliers = local_manual_seed ? std::min(p_.min_inlier_ratio, 0.20) : p_.reloc_min_inlier_ratio;
   const double min_overlap = local_manual_seed ? p_.manual_min_map_overlap : p_.reloc_min_map_overlap;
-  const double min_wall_ratio = local_manual_seed ? std::min(0.10, p_.reloc_min_wall_inlier_ratio)
+  const double min_wall_ratio = local_manual_seed ? std::min(0.08, p_.reloc_min_wall_inlier_ratio)
                                                   : p_.reloc_min_wall_inlier_ratio;
   const int min_wall_pts = local_manual_seed ? std::min(45, p_.reloc_min_wall_inliers) : p_.reloc_min_wall_inliers;
 
@@ -759,6 +771,13 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
     const double diag_tilt =
         diag.converged ? std::acos(std::clamp((diag.T.linear() * kf.up_body).z(), -1.0, 1.0)) * 180.0 / M_PI : 0.0;
     if (local_manual_seed) {
+      // 若手标点附近已有中等以上重合率 (>=0.45)，说明车就在附近只是局部遮挡/抖动，严禁回退全局把车瞬移到 30m 外的相似走廊
+      if (has_manual_body_pose_ && diag.map_overlap_ratio >= 0.45) {
+        log(fmt("[重定位] 关键帧 %d (人工初值) 局部校验暂未达标（重合率=%.2f, 内点率=%.2f, 立面=%d点, "
+                "RMSE=%.3fm, 倾角=%.1f°），保持手标初值下一帧重试（禁止全局乱跳）...",
+                kf.id, diag.map_overlap_ratio, diag.inlier_ratio, diag.wall_inliers, diag.rmse, diag_tilt));
+        return false;
+      }
       manual_pose_pending_ = false;
       has_manual_body_pose_ = false;
       p_.has_initial_pose = false;

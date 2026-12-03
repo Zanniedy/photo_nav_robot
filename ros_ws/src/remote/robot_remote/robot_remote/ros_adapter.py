@@ -59,6 +59,12 @@ class RosAdapter:
         self._estop_pub = self.node.create_publisher(Bool, '/robot/estop', transient_qos)
         self._goal_pub = self.node.create_publisher(PoseStamped, '/goal_pose', 10)
         self._cancel_pub = self.node.create_publisher(Empty, '/planning/cancel', 10)
+        self._track_mode_pub = self.node.create_publisher(
+            Bool, '/planning/track_mode', transient_qos
+        )
+        self._tracks_reload_pub = self.node.create_publisher(
+            Empty, '/planning/tracks_reload', 10
+        )
         self._initial_pose_pub = self.node.create_publisher(
             PoseWithCovarianceStamped, '/initialpose', 10
         )
@@ -512,6 +518,12 @@ class RosAdapter:
             self._goal_seq += 1
             self._active_goal = None
         self._cancel_pub.publish(Empty())
+
+    def publish_track_mode(self, enabled: bool) -> None:
+        self._track_mode_pub.publish(Bool(data=bool(enabled)))
+
+    def publish_tracks_reload(self) -> None:
+        self._tracks_reload_pub.publish(Empty())
 
     def _on_person_state(self, msg: String) -> None:
         try:

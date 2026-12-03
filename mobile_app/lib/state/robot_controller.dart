@@ -118,6 +118,26 @@ class RobotController extends ChangeNotifier {
     return false;
   }
 
+  bool get canEditTrack {
+    if (!_connected || _status.estopped) return false;
+    final s = _status.state;
+    if (s == SysState.mapping || s == SysState.savingMap) return false;
+    return editableMapName != null && _mapData != null;
+  }
+
+  bool get canRecordTrack {
+    if (!_connected || _status.estopped || !_status.localized) return false;
+    final s = _status.state;
+    return (s == SysState.navReady || s == SysState.patrolPaused) &&
+        editableMapName != null;
+  }
+
+  bool get trackMode => _status.trackMode;
+  bool get trackRecording => _status.trackRecording;
+  List<List<double>> get trackRecordPoints => _status.trackRecordPoints;
+  TrackSkeletonData get currentTrack =>
+      _mapData?.track ?? const TrackSkeletonData();
+
   bool get canTeleop {
     final s = _status.state;
     return _connected &&
@@ -655,6 +675,90 @@ class RobotController extends ChangeNotifier {
         }
       },
     );
+  }
+
+  Future<void> setTrackMode(bool enabled, {double? corridorHalfWidth}) async {
+    final targetMap = editableMapName;
+    final ok = await _exec(
+      Cmd.setTrackMode,
+      data: {
+        if (targetMap != null) 'map_name': targetMap,
+        'enabled': enabled,
+        if (corridorHalfWidth != null)
+          'corridor_half_width': double.parse(corridorHalfWidth.toStringAsFixed(2)),
+      },
+      okToast: enabled ? '已开启轨道强吸附模式（遇障小幅绕回）' : '已切换为自由规划模式',
+    );
+    if (ok && targetMap != null) {
+      await refreshCurrentMapData(mapName: targetMap);
+    }
+  }
+
+  Future<void> autoGenerateTrack({double spacing = 0.75}) async {
+    final targetMap = editableMapName;
+    if (targetMap == null) return;
+    final ok = await _exec(
+      Cmd.autoGenTrack,
+      data: {'map_name': targetMap, 'spacing': spacing},
+      okToast: '已根据建图轨迹自动生成先验轨道骨架',
+    );
+    if (ok) {
+      await refreshCurrentMapData(mapName: targetMap);
+    }
+  }
+
+  Future<bool> saveTrack(
+    List<TrackNodeData> nodes,
+    List<TrackEdgeData> edges, {
+    bool? enabled,
+    double? corridorHalfWidth,
+  }) async {
+    final targetMap = editableMapName;
+    if (targetMap == null) return false;
+    final ok = await _exec(
+      Cmd.saveTrack,
+      data: {
+        'map_name': targetMap,
+        'nodes': nodes.map((n) => n.toJson()).toList(),
+        'edges': edges.map((e) => e.toJson()).toList(),
+        if (enabled != null) 'enabled': enabled,
+        if (corridorHalfWidth != null)
+          'corridor_half_width': double.parse(corridorHalfWidth.toStringAsFixed(2)),
+      },
+      okToast: '轨道骨架已保存并热加载到规划器 (${nodes.length}节点/${edges.length}边)',
+    );
+    if (ok) {
+      await refreshCurrentMapData(mapName: targetMap);
+    }
+    return ok;
+  }
+
+  Future<void> startTrackRecord() async {
+    await _exec(
+      Cmd.startTrackRecord,
+      okToast: '开始录轨：请用双摇杆操控或手推机器人沿理想路线行进',
+    );
+  }
+
+  Future<void> stopTrackRecord({
+    required bool save,
+    bool replace = false,
+  }) async {
+    final targetMap = editableMapName;
+    final ok = await _exec(
+      Cmd.stopTrackRecord,
+      data: {
+        if (targetMap != null) 'map_name': targetMap,
+        'save': save,
+        'replace': replace,
+      },
+      okToast: save
+          ? (replace ? '已用录制轨迹替换轨道骨架' : '已将录制轨迹无缝拼接进轨道骨架')
+          : '已放弃本次录轨',
+    );
+    if (ok && save && targetMap != null) {
+      await refreshCurrentMapData(mapName: targetMap);
+    }
   }
 
   Future<void> stopNavigation() async {

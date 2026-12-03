@@ -16,6 +16,11 @@ class Cmd {
   static const int deleteRoute = 3005;
   static const int deleteMap = 3006;
   static const int setInitialPose = 3007;
+  static const int saveTrack = 3008;
+  static const int autoGenTrack = 3009;
+  static const int setTrackMode = 3010;
+  static const int startTrackRecord = 3011;
+  static const int stopTrackRecord = 3012;
   static const int gotoPoint = 4001;
   static const int startPatrol = 4002;
   static const int pausePatrol = 4003;
@@ -198,6 +203,83 @@ class TaskProgress {
   }
 }
 
+class TrackNodeData {
+  final String id;
+  final double x;
+  final double y;
+
+  const TrackNodeData({
+    required this.id,
+    required this.x,
+    required this.y,
+  });
+
+  factory TrackNodeData.fromJson(Map<String, dynamic> json) {
+    return TrackNodeData(
+      id: (json['id'] as String?) ?? '',
+      x: (json['x'] as num?)?.toDouble() ?? 0.0,
+      y: (json['y'] as num?)?.toDouble() ?? 0.0,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'x': double.parse(x.toStringAsFixed(3)),
+        'y': double.parse(y.toStringAsFixed(3)),
+      };
+}
+
+class TrackEdgeData {
+  final String u;
+  final String v;
+
+  const TrackEdgeData({required this.u, required this.v});
+
+  factory TrackEdgeData.fromJson(Map<String, dynamic> json) {
+    return TrackEdgeData(
+      u: (json['u'] as String?) ?? '',
+      v: (json['v'] as String?) ?? '',
+    );
+  }
+
+  Map<String, dynamic> toJson() => {'u': u, 'v': v};
+}
+
+class TrackSkeletonData {
+  final bool enabled;
+  final double corridorHalfWidth;
+  final List<TrackNodeData> nodes;
+  final List<TrackEdgeData> edges;
+
+  const TrackSkeletonData({
+    this.enabled = true,
+    this.corridorHalfWidth = 0.75,
+    this.nodes = const [],
+    this.edges = const [],
+  });
+
+  bool get hasEdges => edges.isNotEmpty;
+
+  factory TrackSkeletonData.fromJson(Map<String, dynamic>? json) {
+    if (json == null) return const TrackSkeletonData();
+    final rawNodes = (json['nodes'] as List<dynamic>?) ?? const [];
+    final rawEdges = (json['edges'] as List<dynamic>?) ?? const [];
+    return TrackSkeletonData(
+      enabled: (json['enabled'] as bool?) ?? true,
+      corridorHalfWidth:
+          (json['corridor_half_width'] as num?)?.toDouble() ?? 0.75,
+      nodes: rawNodes
+          .whereType<Map<String, dynamic>>()
+          .map(TrackNodeData.fromJson)
+          .toList(),
+      edges: rawEdges
+          .whereType<Map<String, dynamic>>()
+          .map(TrackEdgeData.fromJson)
+          .toList(),
+    );
+  }
+}
+
 class RobotStatus {
   final String state;
   final String? mapName;
@@ -206,6 +288,9 @@ class RobotStatus {
   final int batteryPct;
   final bool estopped;
   final TaskProgress? task;
+  final bool trackMode;
+  final bool trackRecording;
+  final List<List<double>> trackRecordPoints;
 
   const RobotStatus({
     this.state = SysState.idle,
@@ -215,11 +300,25 @@ class RobotStatus {
     this.batteryPct = 100,
     this.estopped = false,
     this.task,
+    this.trackMode = true,
+    this.trackRecording = false,
+    this.trackRecordPoints = const [],
   });
 
   factory RobotStatus.fromJson(Map<String, dynamic> json) {
     final poseRaw = json['pose'];
     final taskRaw = json['task'];
+    final recRaw = (json['track_record_points'] as List<dynamic>?) ?? const [];
+    final recPts = <List<double>>[];
+    for (final item in recRaw) {
+      if (item is List && item.length >= 2) {
+        final x = (item[0] as num?)?.toDouble();
+        final y = (item[1] as num?)?.toDouble();
+        if (x != null && y != null) {
+          recPts.add([x, y]);
+        }
+      }
+    }
     return RobotStatus(
       state: (json['state'] as String?) ?? SysState.idle,
       mapName: json['map_name'] as String?,
@@ -230,6 +329,9 @@ class RobotStatus {
       task: taskRaw is Map<String, dynamic>
           ? TaskProgress.fromJson(taskRaw)
           : null,
+      trackMode: (json['track_mode'] as bool?) ?? true,
+      trackRecording: (json['track_recording'] as bool?) ?? false,
+      trackRecordPoints: recPts,
     );
   }
 }
@@ -244,6 +346,7 @@ class MapFrameData {
   final List<WayPoint> points;
   final String? homePointId;
   final List<PatrolRoute> routes;
+  final TrackSkeletonData track;
 
   const MapFrameData({
     required this.mapName,
@@ -255,6 +358,7 @@ class MapFrameData {
     required this.points,
     required this.homePointId,
     required this.routes,
+    this.track = const TrackSkeletonData(),
   });
 
   factory MapFrameData.fromJson(Map<String, dynamic> json) {
@@ -262,6 +366,7 @@ class MapFrameData {
     final routesRaw = (json['routes'] as List<dynamic>?) ?? const [];
     final origRaw =
         (json['origin'] as Map<String, dynamic>?) ?? const <String, dynamic>{};
+    final trackRaw = json['track'];
     return MapFrameData(
       mapName: (json['map_name'] as String?) ?? '',
       width: (json['width'] as num?)?.toInt() ?? 0,
@@ -278,6 +383,9 @@ class MapFrameData {
           .whereType<Map<String, dynamic>>()
           .map(PatrolRoute.fromJson)
           .toList(),
+      track: TrackSkeletonData.fromJson(
+        trackRaw is Map<String, dynamic> ? trackRaw : null,
+      ),
     );
   }
 }

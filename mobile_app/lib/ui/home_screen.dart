@@ -18,10 +18,24 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
+class _TrackDraftSnapshot {
+  final List<TrackNodeData> nodes;
+  final List<TrackEdgeData> edges;
+  final String? selectedId;
+
+  const _TrackDraftSnapshot(this.nodes, this.edges, this.selectedId);
+}
+
 class _HomeScreenState extends State<HomeScreen> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   bool _initialPoseMode = false;
   bool _markPointMode = false;
+  bool _trackEditMode = false;
+  List<TrackNodeData> _draftNodes = [];
+  List<TrackEdgeData> _draftEdges = [];
+  double _draftCorridor = 0.75;
+  String? _selectedTrackNodeId;
+  final List<_TrackDraftSnapshot> _draftUndo = [];
 
   @override
   void initState() {
@@ -43,6 +57,9 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_markPointMode && !widget.controller.canMarkPointsOnMap) {
       _markPointMode = false;
     }
+    if (_trackEditMode && !widget.controller.canEditTrack) {
+      _trackEditMode = false;
+    }
     final toast = widget.controller.consumeToast();
     if (toast != null && toast.isNotEmpty) {
       ScaffoldMessenger.of(context)
@@ -60,6 +77,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _initialPoseMode = !_initialPoseMode;
       if (_initialPoseMode) {
         _markPointMode = false;
+        _trackEditMode = false;
         widget.controller.stopJoystick();
       }
     });
@@ -71,9 +89,276 @@ class _HomeScreenState extends State<HomeScreen> {
       _markPointMode = !_markPointMode;
       if (_markPointMode) {
         _initialPoseMode = false;
+        _trackEditMode = false;
         widget.controller.stopJoystick();
       }
     });
+  }
+
+  void _enterTrackEditMode() {
+    if (!widget.controller.canEditTrack) return;
+    final tr = widget.controller.currentTrack;
+    setState(() {
+      _initialPoseMode = false;
+      _markPointMode = false;
+      _trackEditMode = true;
+      _draftNodes = List<TrackNodeData>.from(tr.nodes);
+      _draftEdges = List<TrackEdgeData>.from(tr.edges);
+      _draftCorridor = tr.corridorHalfWidth;
+      _selectedTrackNodeId = _draftNodes.isNotEmpty ? _draftNodes.last.id : null;
+      _draftUndo.clear();
+      widget.controller.stopJoystick();
+    });
+  }
+
+  void _pushDraftUndo() {
+    _draftUndo.add(_TrackDraftSnapshot(
+      List<TrackNodeData>.from(_draftNodes),
+      List<TrackEdgeData>.from(_draftEdges),
+      _selectedTrackNodeId,
+    ));
+    if (_draftUndo.length > 40) {
+      _draftUndo.removeAt(0);
+    }
+  }
+
+  void _undoTrackDraft() {
+    if (_draftUndo.isEmpty) return;
+    final snap = _draftUndo.removeLast();
+    setState(() {
+      _draftNodes = snap.nodes;
+      _draftEdges = snap.edges;
+      _selectedTrackNodeId = snap.selectedId;
+    });
+  }
+
+  String _nextDraftNodeId() {
+    final used = {for (final n in _draftNodes) n.id};
+    int k = _draftNodes.length;
+    while (used.contains('n$k')) {
+      k++;
+    }
+    return 'n$k';
+  }
+
+  void _onTrackTapWorld(double wx, double wy) {
+    if (!_trackEditMode) return;
+    _pushDraftUndo();
+    final id = _nextDraftNodeId();
+    final newNode = TrackNodeData(id: id, x: wx, y: wy);
+    setState(() {
+      _draftNodes.add(newNode);
+      if (_selectedTrackNodeId != null) {
+        _draftEdges.add(TrackEdgeData(u: _selectedTrackNodeId!, v: id));
+      }
+      _selectedTrackNodeId = id;
+    });
+  }
+
+  void _onTrackNodeTap(String nodeId) {
+    if (!_trackEditMode) return;
+    if (_selectedTrackNodeId == null) {
+      setState(() => _selectedTrackNodeId = nodeId);
+      return;
+    }
+    if (_selectedTrackNodeId == nodeId) {
+      // 再次点击当前选中节点 -> 取消选中，方便另起一条分支轨
+      setState(() => _selectedTrackNodeId = null);
+      return;
+    }
+    _pushDraftUndo();
+    final prev = _selectedTrackNodeId!;
+    final existingIdx = _draftEdges.indexWhere(
+      (e) => (e.u == prev && e.v == nodeId) || (e.u == nodeId && e.v == prev),
+    );
+    setState(() {
+      if (existingIdx >= 0) {
+        _draftEdges.removeAt(existingIdx);
+      } else {
+        _draftEdges.add(TrackEdgeData(u: prev, v: nodeId));
+      }
+      _selectedTrackNodeId = nodeId;
+    });
+  }
+
+  void _deleteSelectedTrackNode() {
+    final sel = _selectedTrackNodeId;
+    if (sel == null) return;
+    _pushDraftUndo();
+    setState(() {
+      _draftNodes.removeWhere((n) => n.id == sel);
+      _draftEdges.removeWhere((e) => e.u == sel || e.v == sel);
+      _selectedTrackNodeId = _draftNodes.isNotEmpty ? _draftNodes.last.id : null;
+    });
+  }
+
+  void _clearDraftTrack() {
+    if (_draftNodes.isEmpty && _draftEdges.isEmpty) return;
+    _pushDraftUndo();
+    setState(() {
+      _draftNodes = [];
+      _draftEdges = [];
+      _selectedTrackNodeId = null;
+    });
+  }
+
+  Future<void> _saveDraftTrack() async {
+    final ok = await widget.controller.saveTrack(
+      _draftNodes,
+      _draftEdges,
+      corridorHalfWidth: _draftCorridor,
+    );
+    if (ok && mounted) {
+      setState(() {
+        _trackEditMode = false;
+      });
+    }
+  }
+
+  Future<void> _showTrackDialog() async {
+    final ctrl = widget.controller;
+    if (!ctrl.canEditTrack) return;
+    bool enabled = ctrl.trackMode;
+    double corridor = ctrl.currentTrack.corridorHalfWidth;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModal) {
+          final tr = ctrl.currentTrack;
+          final rec = ctrl.trackRecording;
+          return AlertDialog(
+            backgroundColor: const Color(0xFF1A202C),
+            title: Row(
+              children: [
+                const Icon(Icons.alt_route, color: Colors.cyanAccent, size: 20),
+                const SizedBox(width: 8),
+                const Text('先验轨道骨架', style: TextStyle(fontSize: 16)),
+                const Spacer(),
+                Text(
+                  '${tr.nodes.length}节点 · ${tr.edges.length}段',
+                  style: const TextStyle(fontSize: 12, color: Colors.white60),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: enabled,
+                      activeThumbColor: Colors.cyanAccent,
+                      title: const Text(
+                        '启用轨道强吸附模式',
+                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                      ),
+                      subtitle: Text(
+                        enabled
+                            ? '平时死贴骨架中心走；遇行人/箱子允许在 ±${corridor.toStringAsFixed(2)}m 内绕开并回轨'
+                            : '当前为自由规划模式（仅按 A*+ESDF 自由避障）',
+                        style: const TextStyle(fontSize: 11.5, color: Colors.white60),
+                      ),
+                      onChanged: (v) async {
+                        setModal(() => enabled = v);
+                        await ctrl.setTrackMode(v, corridorHalfWidth: corridor);
+                      },
+                    ),
+                    Row(
+                      children: [
+                        const Text(
+                          '允许绕障走廊半宽',
+                          style: TextStyle(fontSize: 12, color: Colors.white70),
+                        ),
+                        Expanded(
+                          child: Slider(
+                            value: corridor.clamp(0.40, 1.20),
+                            min: 0.40,
+                            max: 1.20,
+                            divisions: 16,
+                            label: '±${corridor.toStringAsFixed(2)}m',
+                            onChanged: (v) => setModal(() => corridor = v),
+                            onChangeEnd: (v) => ctrl.setTrackMode(
+                              enabled,
+                              corridorHalfWidth: v,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          '±${corridor.toStringAsFixed(2)}m',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.cyanAccent,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const Divider(height: 18, color: Colors.white12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.tonalIcon(
+                          onPressed: () async {
+                            Navigator.pop(ctx);
+                            await ctrl.autoGenerateTrack();
+                          },
+                          icon: const Icon(Icons.auto_fix_high, size: 16),
+                          label: const Text('建图轨迹自动生成'),
+                        ),
+                        FilledButton.tonalIcon(
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            _enterTrackEditMode();
+                          },
+                          icon: const Icon(Icons.edit_road, size: 16),
+                          label: const Text('地图手动编辑轨道'),
+                        ),
+                        if (ctrl.canRecordTrack && !rec)
+                          FilledButton.tonalIcon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: const Color(0xFF4A1530),
+                              foregroundColor: Colors.pinkAccent.shade100,
+                            ),
+                            onPressed: () async {
+                              Navigator.pop(ctx);
+                              await ctrl.startTrackRecord();
+                            },
+                            icon: const Icon(Icons.fiber_manual_record, size: 16),
+                            label: const Text('遥控/推车实时录轨'),
+                          ),
+                        if (rec)
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: Colors.pinkAccent,
+                            ),
+                            onPressed: () async {
+                              Navigator.pop(ctx);
+                              await ctrl.stopTrackRecord(save: true, replace: false);
+                            },
+                            icon: const Icon(Icons.stop, size: 16),
+                            label: const Text('结束录轨并拼接保存'),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('关闭'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
   }
 
   Future<void> _handleInitialPosePicked(
@@ -812,6 +1097,51 @@ class _HomeScreenState extends State<HomeScreen> {
                       : Colors.white54,
                 ),
               ),
+            if (ctrl.canEditTrack)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 7),
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 30),
+                    backgroundColor: ctrl.trackRecording
+                        ? Colors.pinkAccent.withValues(alpha: 0.25)
+                        : (ctrl.trackMode
+                            ? Colors.cyan.withValues(alpha: 0.16)
+                            : Colors.transparent),
+                    side: BorderSide(
+                      color: ctrl.trackRecording
+                          ? Colors.pinkAccent
+                          : (ctrl.trackMode
+                              ? Colors.cyanAccent.withValues(alpha: 0.8)
+                              : Colors.white24),
+                    ),
+                  ),
+                  onPressed: _showTrackDialog,
+                  icon: Icon(
+                    ctrl.trackRecording
+                        ? Icons.fiber_manual_record
+                        : Icons.alt_route,
+                    size: 14,
+                    color: ctrl.trackRecording
+                        ? Colors.pinkAccent
+                        : (ctrl.trackMode ? Colors.cyanAccent : Colors.white54),
+                  ),
+                  label: Text(
+                    ctrl.trackRecording
+                        ? '录轨(${ctrl.trackRecordPoints.length})'
+                        : (ctrl.trackMode ? '轨道:开' : '自由'),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: ctrl.trackRecording
+                          ? Colors.pinkAccent.shade100
+                          : (ctrl.trackMode ? Colors.cyanAccent : Colors.white70),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
             if (ctrl.connected)
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 7),
@@ -939,10 +1269,25 @@ class _HomeScreenState extends State<HomeScreen> {
                 activeTargetId: st.task?.targetPointId,
                 initialPoseMode: _initialPoseMode,
                 markPointMode: _markPointMode,
+                trackModeEnabled: ctrl.trackMode,
+                trackEditMode: _trackEditMode,
+                trackOverride: _trackEditMode
+                    ? TrackSkeletonData(
+                        enabled: ctrl.trackMode,
+                        corridorHalfWidth: _draftCorridor,
+                        nodes: _draftNodes,
+                        edges: _draftEdges,
+                      )
+                    : null,
+                selectedTrackNodeId: _selectedTrackNodeId,
+                trackRecording: ctrl.trackRecording,
+                trackRecordPoints: ctrl.trackRecordPoints,
                 pendingInitialPose: ctrl.lastInitialPose,
                 onPointTap: _onPointTapped,
                 onMapLongPress: _onMapLongPressed,
                 onMapTapToMark: _showNameAndSavePointAt,
+                onTrackTapWorld: _onTrackTapWorld,
+                onTrackNodeTap: _onTrackNodeTap,
                 onInitialPosePicked: _handleInitialPosePicked,
                 onCancelInitialPoseMode: () =>
                     setState(() => _initialPoseMode = false),
@@ -950,8 +1295,169 @@ class _HomeScreenState extends State<HomeScreen> {
                     setState(() => _markPointMode = false),
               ),
             ),
-            // 左手圆盘摇杆：前后移动 (Vx)（设初值/标点模式下暂隐避免遮挡地图）
-            if (ctrl.showJoystick && !_initialPoseMode && !_markPointMode)
+            // 轨道手动编辑悬浮工具条
+            if (_trackEditMode)
+              Positioned(
+                top: 48,
+                left: 10,
+                right: 60,
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xEE0A242E),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.cyanAccent, width: 1.3),
+                    ),
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          '轨道编辑 (${_draftNodes.length}点/${_draftEdges.length}段)：点空白加点连线，点节点切换/断连',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: Colors.cyanAccent,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          onPressed:
+                              _draftUndo.isEmpty ? null : _undoTrackDraft,
+                          child: const Text('撤销', style: TextStyle(fontSize: 11)),
+                        ),
+                        OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          onPressed: _selectedTrackNodeId == null
+                              ? null
+                              : _deleteSelectedTrackNode,
+                          child:
+                              const Text('删节点', style: TextStyle(fontSize: 11)),
+                        ),
+                        OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          onPressed:
+                              _draftNodes.isEmpty ? null : _clearDraftTrack,
+                          child: const Text('清空', style: TextStyle(fontSize: 11)),
+                        ),
+                        TextButton(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          onPressed: () =>
+                              setState(() => _trackEditMode = false),
+                          child: const Text('取消', style: TextStyle(fontSize: 11)),
+                        ),
+                        FilledButton(
+                          style: FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                          ),
+                          onPressed: _saveDraftTrack,
+                          child: const Text(
+                            '保存轨道',
+                            style: TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            // 实时录轨状态悬浮条（不遮挡下方双摇杆）
+            if (ctrl.trackRecording && !_trackEditMode)
+              Positioned(
+                top: 48,
+                left: 10,
+                right: 60,
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xEE3B1024),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.pinkAccent, width: 1.3),
+                    ),
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        const Icon(
+                          Icons.fiber_manual_record,
+                          size: 14,
+                          color: Colors.pinkAccent,
+                        ),
+                        Text(
+                          '正在录轨（已采 ${ctrl.trackRecordPoints.length} 点）· 可摇杆开或推车走一圈',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: Colors.pinkAccent.shade100,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        TextButton(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          onPressed: () => ctrl.stopTrackRecord(save: false),
+                          child: const Text('放弃', style: TextStyle(fontSize: 11)),
+                        ),
+                        OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          onPressed: () =>
+                              ctrl.stopTrackRecord(save: true, replace: true),
+                          child: const Text(
+                            '覆盖保存',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                        ),
+                        FilledButton(
+                          style: FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                          ),
+                          onPressed: () =>
+                              ctrl.stopTrackRecord(save: true, replace: false),
+                          child: const Text(
+                            '拼接保存',
+                            style: TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            // 左手圆盘摇杆：前后移动 (Vx)（设初值/标点/手动编辑轨道模式下暂隐避免遮挡地图）
+            if (ctrl.showJoystick &&
+                !_initialPoseMode &&
+                !_markPointMode &&
+                !_trackEditMode)
               Positioned(
                 left: 22,
                 bottom: 16,
@@ -964,7 +1470,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             // 底部居中：慢速精控 / 标准档 一键切换胶囊按钮
-            if (ctrl.showJoystick && !_initialPoseMode && !_markPointMode)
+            if (ctrl.showJoystick &&
+                !_initialPoseMode &&
+                !_markPointMode &&
+                !_trackEditMode)
               Align(
                 alignment: Alignment.bottomCenter,
                 child: Padding(
@@ -1002,7 +1511,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             // 右手圆盘摇杆：左右转向 (Wz)
-            if (ctrl.showJoystick && !_initialPoseMode && !_markPointMode)
+            if (ctrl.showJoystick &&
+                !_initialPoseMode &&
+                !_markPointMode &&
+                !_trackEditMode)
               Positioned(
                 right: 22,
                 bottom: 16,

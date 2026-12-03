@@ -30,6 +30,7 @@ def launch_nodes(context):
             raise ValueError('MID-70 broadcast code is required')
         nodes.append(Node(
             package='livox_ros2_driver', executable='livox_ros2_driver_node', output='screen',
+            respawn=True, respawn_delay=2.0,
             parameters=[{'xfer_format': 1, 'multi_topic': 0, 'data_src': 0,
                          'publish_freq': 10.0, 'output_data_type': 0,
                          'frame_id': 'mid70_link', 'user_config_path': driver_config,
@@ -52,7 +53,7 @@ def launch_nodes(context):
             remappings=[('cmd_vel', drive_cmd_vel)]))
     nodes.append(
         Node(package='robot_input', executable='input_node', name='robot_input',
-             output='screen', parameters=[config])
+             output='screen', respawn=True, respawn_delay=1.5, parameters=[config])
     )
     if start_remote:
         nodes.append(Node(package='robot_remote', executable='remote_node', output='screen'))

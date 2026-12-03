@@ -18,7 +18,7 @@ struct NodeConfig {
   double map_autosave_period = 30.0;  // s; <= 0 saves only on exit / service call
   double acc_scale = 1.0;  // raw IMU acc -> m/s^2
   bool publish_tf = true;
-  bool publish_imu_rate_odom = true;  // publish /zhao_lio/odom at full IMU rate (no 10Hz cap)
+  bool publish_imu_rate_odom = false;  // 默认10Hz雷达帧率发布，避免200Hz TF/pose把板端Python节点灌满100% CPU
 };
 
 inline std::string expand_home(const std::string& path) {

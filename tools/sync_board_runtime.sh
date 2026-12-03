@@ -22,6 +22,16 @@ rsync -az --delete \
 
 rsync -az --delete \
   --exclude='__pycache__' --exclude='.pytest_cache' --exclude='*.pyc' \
+  "${REPO_ROOT}/ros_ws/src/input/robot_input/" \
+  "${BOARD_TARGET}:${REMOTE_ROOT}/ros_ws/src/input/robot_input/"
+
+rsync -az \
+  "${REPO_ROOT}/tools/lidar_watchdog.py" \
+  "${REPO_ROOT}/tools/start_gateway_service.sh" \
+  "${BOARD_TARGET}:${REMOTE_ROOT}/"
+
+rsync -az --delete \
+  --exclude='__pycache__' --exclude='.pytest_cache' --exclude='*.pyc' \
   "${REPO_ROOT}/ros_ws/src/planning/robot_planner_mpc/" \
   "${BOARD_TARGET}:${REMOTE_ROOT}/ros_ws/src/planning/robot_planner_mpc/"
 
@@ -122,9 +132,15 @@ source /opt/ros/humble/setup.bash
 if [[ -f "$HOME/max_robot/ros_ws/install_mid70/local_setup.bash" ]]; then
   source "$HOME/max_robot/ros_ws/install_mid70/local_setup.bash"
 fi
+for pkg_dir in "$HOME/max_robot/ros_ws/install_mid70"/*; do
+  if [[ -r "$pkg_dir/share/$(basename "$pkg_dir")/local_setup.bash" ]]; then
+    source "$pkg_dir/share/$(basename "$pkg_dir")/local_setup.bash"
+  fi
+done
 if [[ -f "$HOME/max_robot/ros_ws/install_cross9/local_setup.bash" ]]; then
   source "$HOME/max_robot/ros_ws/install_cross9/local_setup.bash"
 fi
+export CMAKE_PREFIX_PATH="$HOME/max_robot/ros_ws/install_cross9:$HOME/max_robot/ros_ws/install_mid70${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
 set -u
 
 cd "$HOME/max_robot/ros_ws"
@@ -158,6 +174,14 @@ for legacy_prefix in "$HOME/max_robot/ros_ws/install_cross9" "$HOME/max_robot/ro
     done
   fi
 done
+
+# 将 robot_input 与 person_locator 最新 Python 模块同步进板端既有安装前缀
+if [[ -d "$HOME/max_robot/ros_ws/install_mid70/robot_input/lib/python3.10/site-packages/robot_input" ]]; then
+  rsync -a --exclude='__pycache__' --exclude='*.pyc' \
+    "$HOME/max_robot/ros_ws/src/input/robot_input/robot_input/" \
+    "$HOME/max_robot/ros_ws/install_mid70/robot_input/lib/python3.10/site-packages/robot_input/"
+fi
+chmod +x "$HOME/max_robot/lidar_watchdog.py" "$HOME/max_robot/start_gateway_service.sh" 2>/dev/null || true
 
 # 将 person_locator 最新动态点云匹配模块与配置同步进板端既有安装前缀
 if [[ -d "$HOME/max_robot/ros_ws/install_mid70/person_locator/lib/python3.10/site-packages/person_locator" ]]; then

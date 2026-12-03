@@ -32,6 +32,8 @@ class InputNode(Node):
             'clock_jump_sec': 0.25, 'max_scan_duration_sec': 0.2,
             'stale_timeout_sec': 1.0, 'max_points': 100000,
             'imu_queue_depth': 200, 'lidar_queue_depth': 10,
+            'auto_recover_clock_jump': True,
+            'auto_recover_consecutive_rejects': 5,
         }
         self.config = {name: self.declare_parameter(name, value).value
                        for name, value in defaults.items()}
@@ -58,6 +60,8 @@ class InputNode(Node):
                                'last_error': '', 'last_steady_ns': None,
                                'source_ns': 0, 'received_ns': 0, 'output_ns': 0,
                                'offset_ns': 0} for stream in self.mappers}
+        self._consec_rejects = {stream: 0 for stream in self.mappers}
+        self._last_auto_reset_ns = 0
         self.epoch = 0
         imu_qos = QoSProfile(depth=self.config['imu_queue_depth'],
                             reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -83,12 +87,44 @@ class InputNode(Node):
     def reject(self, stream, error):
         self.stats[stream]['rejected'] += 1
         self.stats[stream]['last_error'] = str(error)
+        self._consec_rejects[stream] += 1
 
     def record(self, stream, aligned, steady_ns):
         self.stats[stream].update(vars(aligned))
         self.stats[stream]['published'] += 1
         self.stats[stream]['last_steady_ns'] = steady_ns
         self.stats[stream]['last_error'] = ''
+        self._consec_rejects[stream] = 0
+
+    def _align_with_recovery(self, stream, source_ns, received_ns, steady_ns, duration_ns=0):
+        try:
+            return self.mappers[stream].align(source_ns, received_ns, steady_ns, duration_ns)
+        except ValueError as error:
+            if not self.config['auto_recover_clock_jump']:
+                raise
+            err_msg = str(error)
+            is_clock_jump = 'host clock jumped' in err_msg
+            recoverable = is_clock_jump or any(
+                key in err_msg for key in ('stale', 'in the future', 'not increasing')
+            )
+            threshold = max(1, int(self.config['auto_recover_consecutive_rejects']))
+            should_reset = is_clock_jump or (
+                recoverable and (self._consec_rejects[stream] + 1) >= threshold
+            )
+            # 1s 最小重置间隔防止损坏数据引发高频重置
+            if not should_reset or (steady_ns - self._last_auto_reset_ns) < 1_000_000_000:
+                raise
+            self._last_auto_reset_ns = steady_ns
+            for mapper in self.mappers.values():
+                mapper.reset()
+            for key in self._consec_rejects:
+                self._consec_rejects[key] = 0
+            self.epoch += 1
+            self.get_logger().warning(
+                f'[robot_input] 检测到 {stream} 时间戳异常 ({err_msg})，'
+                f'已自动重置时间锚点 (epoch={self.epoch}) 避免点云/IMU 假掉线锁死'
+            )
+            return self.mappers[stream].align(source_ns, received_ns, steady_ns, duration_ns)
 
     def on_imu(self, message):
         received_ns, steady_ns = self.get_clock().now().nanoseconds, time.monotonic_ns()
@@ -101,7 +137,7 @@ class InputNode(Node):
                       for axis in ('x', 'y', 'z')]
             if not all(math.isfinite(value) for value in values):
                 raise ValueError('non-finite IMU measurement')
-            aligned = self.mappers['imu'].align(stamp_ns(message.header.stamp), received_ns, steady_ns)
+            aligned = self._align_with_recovery('imu', stamp_ns(message.header.stamp), received_ns, steady_ns)
             output = copy(message)
             output.header = Header(frame_id=message.header.frame_id)
             set_stamp(output.header.stamp, aligned.output_ns)
@@ -126,7 +162,7 @@ class InputNode(Node):
                 cloud_builder = make_cloud
             if header.frame_id != self.config['lidar_frame']:
                 raise ValueError('unexpected lidar frame; do not relabel without a transform')
-            aligned = self.mappers['lidar'].align(source_ns, received_ns, steady_ns, duration_ns)
+            aligned = self._align_with_recovery('lidar', source_ns, received_ns, steady_ns, duration_ns)
             set_stamp(header.stamp, aligned.output_ns)
             self.lidar_pub.publish(cloud_builder(header, points))
             self.record('lidar', aligned, steady_ns)

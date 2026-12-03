@@ -57,6 +57,7 @@ struct MincoS2Config {
   double heading_eps = 0.05;             // 切线朝向单位向量平滑正则项 (m/s)
   double rho_time = 0.20;
   double w_obs = 1500.0;
+  double w_track = 35.0;  // 轨道模式弹性回轨权重（远小于 w_obs，自由段贴轨、遇障礼让绕开）
   double w_vel = 2000.0;
   double w_acc = 1500.0;
   double w_omega = 800.0;
@@ -98,14 +99,16 @@ public:
                                   const Eigen::Vector2d& vM,
                                   int num_pieces,
                                   const Eigen::VectorXd& x,
-                                  Eigen::VectorXd& grad) const;
+                                  Eigen::VectorXd& grad,
+                                  const std::vector<Eigen::Vector2d>* track_guide = nullptr) const;
 
   // 端到端优化：由前端 A* 航点 waypoints (M+1 个点) 与起止速度生成最优三次时空轨迹
   bool optimize(const GridEsdfMap& map,
                 const std::vector<Eigen::Vector2d>& waypoints,
                 const Eigen::Vector2d& start_vel,
                 const Eigen::Vector2d& end_vel,
-                CubicTrajectory& out_traj) const;
+                CubicTrajectory& out_traj,
+                const std::vector<Eigen::Vector2d>* track_guide = nullptr) const;
 
 private:
   MincoS2Config cfg_;

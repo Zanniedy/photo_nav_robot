@@ -45,6 +45,10 @@ planner_mpc_node:
     inplace_turn_penalty: 1.20
     static_obstacle_penalty: 90.0
     esdf_proximity_weight: 4.5
+    # 先验轨道骨架（强吸附沿轨中心 + 遇障允许 ±0.75m 小幅绕开并迅速回轨）
+    track_mode_default: true
+    track_corridor_half_width: 0.75
+    track_attraction_weight: 18.0
     local_horizon_m: 6.5
     segment_length_m: 0.65
     max_segments: 12
@@ -61,28 +65,29 @@ planner_mpc_node:
     minco_heading_eps: 0.05
     minco_rho_time: 0.06
     minco_w_obs: 2500.0
+    minco_w_track: 35.0
     minco_w_vel: 2200.0
     minco_w_acc: 1800.0
     minco_w_omega: 2200.0
     minco_max_iters: 80
 
-    # 误差态 LTV-MPC（低速高阻尼柔顺转向：加大前瞻与转向阻尼，彻底消除底盘转向门槛引发的左右摆头画龙）
+    # 误差态 LTV-MPC（黄金阻尼区：既保证横向误差 >8cm 时输出 >0.12rad/s 及时拉回，又不引发左右画龙）
     mpc_horizon: 20
     mpc_dt: 0.08
-    mpc_q_x: 4.0
-    mpc_q_y: 4.5
-    mpc_q_yaw: 3.5
-    mpc_r_v: 2.0
-    mpc_r_w: 14.0
-    mpc_rd_v: 6.0
-    mpc_rd_w: 28.0
+    mpc_q_x: 5.0
+    mpc_q_y: 8.0
+    mpc_q_yaw: 5.0
+    mpc_r_v: 1.8
+    mpc_r_w: 5.0
+    mpc_rd_v: 5.5
+    mpc_rd_w: 18.0
     mpc_tau_v: 0.15
     mpc_tau_w: 0.00
 
-    # 正后方起步防摆动掉头（>115°才原地转，<75°即切入同步 MINCO+MPC 弧线追踪）
-    turnaround_enter_rad: 2.00
-    turnaround_exit_rad: 1.31
-    turnaround_wz: 0.36
+    # 原地对齐航向滞回门槛：路径偏离车头 >45° 先原地对准到 <15° 再起步前行，杜绝不齐yaw与斜着蹭墙
+    turnaround_enter_rad: 0.78
+    turnaround_exit_rad: 0.26
+    turnaround_wz: 0.38
 
     # 脱困后退机制（带静态墙+局部ESDF双护尾检测，安全后退 0.50m 脱离死角再重规划）
     backup_distance: 0.50

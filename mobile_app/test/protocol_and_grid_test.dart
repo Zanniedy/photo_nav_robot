@@ -139,4 +139,46 @@ void main() {
     expect(p.globalPath[1].x, closeTo(1.5, 1e-6));
     expect(p.globalPath[1].y, closeTo(0.4, 1e-6));
   });
+
+  test('parses prior track skeleton in map frame and status frame', () {
+    final map = MapFrameData.fromJson({
+      'map_name': 'floor_1',
+      'width': 10,
+      'height': 10,
+      'resolution': 0.05,
+      'origin': {'x': 0.0, 'y': 0.0, 'yaw': 0.0},
+      'data_b64': '',
+      'points': const [],
+      'routes': const [],
+      'track': {
+        'version': 1,
+        'enabled': true,
+        'corridor_half_width': 0.72,
+        'nodes': [
+          {'id': 'n0', 'x': 0.0, 'y': 0.0},
+          {'id': 'n1', 'x': 2.5, 'y': 0.0},
+        ],
+        'edges': [
+          {'u': 'n0', 'v': 'n1'},
+        ],
+      },
+    });
+    expect(map.track.enabled, isTrue);
+    expect(map.track.corridorHalfWidth, closeTo(0.72, 1e-6));
+    expect(map.track.nodes.length, 2);
+    expect(map.track.edges.length, 1);
+
+    final st = RobotStatus.fromJson({
+      'state': 'NAV_READY',
+      'track_mode': false,
+      'track_recording': true,
+      'track_record_points': [
+        [0.0, 0.0],
+        [0.5, 0.2],
+      ],
+    });
+    expect(st.trackMode, isFalse);
+    expect(st.trackRecording, isTrue);
+    expect(st.trackRecordPoints.length, 2);
+  });
 }

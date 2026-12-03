@@ -16,6 +16,7 @@ zhao_lio:
     update_strategy: pointwise_prematch
     num_threads: 4
     publish_pointwise_odom: false
+    publish_imu_rate_odom: false
     blind_min: 0.5
     blind_max: 100.0
     point_filter_num: 1

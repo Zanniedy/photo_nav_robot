@@ -499,6 +499,10 @@ class MapStore:
                 'routes': [],
             }
             self._save_points_doc(staging, doc)
+            # 建图存盘时自动从人推车/遥控走过的 keyframes.txt 生成初始先验轨道骨架
+            auto_track = self._build_track_from_keyframes(kf_xyz, doc)
+            if auto_track['edges']:
+                self._save_tracks_doc(staging, auto_track)
 
             dest = self.maps_root / valid_name
             backup = self.maps_root / f'.backup_{valid_name}_{uuid.uuid4().hex[:6]}'
@@ -605,6 +609,7 @@ class MapStore:
                 'points': doc['points'],
                 'home_point_id': doc['home_point_id'],
                 'routes': doc['routes'],
+                'track': self._load_tracks_doc(mdir),
             }
 
     def delete_map(self, map_name: str) -> None:
@@ -823,3 +828,369 @@ class MapStore:
                     raise CommandError(ErrCode.NOT_FOUND, f'点位不存在: {key}')
                 pts.append(dict(pt))
             return pts, (True if loop is None else bool(loop)), None
+
+    # ── 先验轨道骨架 (tracks.json) 管理：自动生成 / 手动编辑 / 遥控录轨 ──────
+
+    @staticmethod
+    def _default_tracks_doc() -> dict[str, Any]:
+        return {
+            'version': 1,
+            'enabled': True,
+            'corridor_half_width': 0.75,
+            'nodes': [],
+            'edges': [],
+        }
+
+    def _load_tracks_doc(self, map_dir: Path) -> dict[str, Any]:
+        tfile = map_dir / 'tracks.json'
+        if not tfile.is_file():
+            return self._default_tracks_doc()
+        try:
+            raw = json.loads(tfile.read_text(encoding='utf-8'))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return self._default_tracks_doc()
+        if not isinstance(raw, dict):
+            return self._default_tracks_doc()
+        enabled = bool(raw.get('enabled', True))
+        try:
+            corridor = float(raw.get('corridor_half_width', 0.75))
+            if not math.isfinite(corridor):
+                corridor = 0.75
+        except (TypeError, ValueError):
+            corridor = 0.75
+        corridor = max(0.25, min(2.5, corridor))
+        nodes: list[dict[str, Any]] = []
+        valid_ids: set[str] = set()
+        for idx, item in enumerate(raw.get('nodes') or []):
+            if not isinstance(item, dict):
+                continue
+            try:
+                x = float(item['x'])
+                y = float(item['y'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            nid = str(item.get('id') or f'n{idx}').strip() or f'n{idx}'
+            if nid in valid_ids:
+                nid = f'{nid}_{idx}'
+            valid_ids.add(nid)
+            nodes.append({'id': nid, 'x': round(x, 3), 'y': round(y, 3)})
+
+        edges: list[dict[str, str]] = []
+        seen_edges: set[tuple[str, str]] = set()
+        for item in raw.get('edges') or []:
+            if not isinstance(item, dict):
+                continue
+            u = str(item.get('u', '')).strip()
+            v = str(item.get('v', '')).strip()
+            if not u or not v or u == v or u not in valid_ids or v not in valid_ids:
+                continue
+            key = (u, v) if u < v else (v, u)
+            if key in seen_edges:
+                continue
+            seen_edges.add(key)
+            edges.append({'u': u, 'v': v})
+
+        return {
+            'version': 1,
+            'enabled': enabled,
+            'corridor_half_width': round(corridor, 3),
+            'nodes': nodes,
+            'edges': edges,
+        }
+
+    def _save_tracks_doc(self, map_dir: Path, doc: dict[str, Any]) -> dict[str, Any]:
+        clean = {
+            'version': 1,
+            'enabled': bool(doc.get('enabled', True)),
+            'corridor_half_width': round(
+                max(0.25, min(2.5, float(doc.get('corridor_half_width', 0.75)))),
+                3,
+            ),
+            'nodes': list(doc.get('nodes') or []),
+            'edges': list(doc.get('edges') or []),
+        }
+        tmp = map_dir / '.tracks.json.tmp'
+        target = map_dir / 'tracks.json'
+        tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        os.replace(tmp, target)
+        return clean
+
+    @staticmethod
+    def _build_track_from_keyframes(
+        kf_xyz: np.ndarray,
+        points_doc: dict[str, Any] | None = None,
+        *,
+        spacing: float = 0.75,
+        loop_connect_dist: float = 1.40,
+    ) -> dict[str, Any]:
+        """从建图轨迹 keyframes.txt 自动抽稀并缝合回环/岔路口生成骨架轨道；若无关键帧则回退巡逻点。"""
+        nodes: list[dict[str, Any]] = []
+        edges: list[dict[str, str]] = []
+        seen_edges: set[tuple[str, str]] = set()
+
+        def _add_edge(u_id: str, v_id: str) -> None:
+            if u_id == v_id:
+                return
+            key = (u_id, v_id) if u_id < v_id else (v_id, u_id)
+            if key not in seen_edges:
+                seen_edges.add(key)
+                edges.append({'u': u_id, 'v': v_id})
+
+        if kf_xyz is not None and len(kf_xyz) >= 2:
+            raw_xy = [(float(row[0]), float(row[1])) for row in kf_xyz]
+            # 1) 按 spacing 抽稀主轨节点，保持骨架简洁清晰、方便手机端二次微调
+            sampled: list[tuple[float, float]] = [raw_xy[0]]
+            for x, y in raw_xy[1:]:
+                lx, ly = sampled[-1]
+                if math.hypot(x - lx, y - ly) >= spacing:
+                    sampled.append((x, y))
+            if math.hypot(raw_xy[-1][0] - sampled[-1][0], raw_xy[-1][1] - sampled[-1][1]) >= 0.25:
+                sampled.append(raw_xy[-1])
+
+            for idx, (x, y) in enumerate(sampled):
+                nodes.append({'id': f'n{idx}', 'x': round(x, 3), 'y': round(y, 3)})
+            for idx in range(len(nodes) - 1):
+                _add_edge(nodes[idx]['id'], nodes[idx + 1]['id'])
+
+            # 2) 自动缝合闭环与重访岔口（非邻近节点间距离 <= loop_connect_dist 时按段取最近一对连边）
+            n = len(nodes)
+            last_stitched = -10
+            for i in range(n):
+                if i - last_stitched < 3:
+                    continue
+                best_j = -1
+                best_d = loop_connect_dist
+                xi, yi = nodes[i]['x'], nodes[i]['y']
+                for j in range(i + 4, n):
+                    d = math.hypot(nodes[j]['x'] - xi, nodes[j]['y'] - yi)
+                    if d < best_d:
+                        best_d = d
+                        best_j = j
+                if best_j >= 0:
+                    _add_edge(nodes[i]['id'], nodes[best_j]['id'])
+                    last_stitched = i
+
+        # 若 keyframes 过少（如测试地图），尝试用 points.json 里的巡逻路线兜底
+        if len(edges) == 0 and points_doc:
+            pts = list(points_doc.get('points') or [])
+            by_id = {p['id']: p for p in pts}
+            routes = list(points_doc.get('routes') or [])
+            seq_pts: list[dict[str, Any]] = []
+            loop = False
+            if routes:
+                rt = routes[0]
+                seq_pts = [by_id[pid] for pid in rt.get('point_ids', []) if pid in by_id]
+                loop = bool(rt.get('loop', True))
+            elif len(pts) >= 2:
+                seq_pts = pts
+            for idx, p in enumerate(seq_pts):
+                nodes.append({'id': f'n{idx}', 'x': round(float(p['x']), 3), 'y': round(float(p['y']), 3)})
+            for idx in range(len(nodes) - 1):
+                _add_edge(nodes[idx]['id'], nodes[idx + 1]['id'])
+            if loop and len(nodes) >= 3:
+                _add_edge(nodes[-1]['id'], nodes[0]['id'])
+
+        return {
+            'version': 1,
+            'enabled': True,
+            'corridor_half_width': 0.75,
+            'nodes': nodes,
+            'edges': edges,
+        }
+
+    def get_track(self, map_name: str) -> dict[str, Any]:
+        with self._lock:
+            mdir = self._map_dir(map_name)
+            if not mdir.is_dir():
+                raise CommandError(ErrCode.NOT_FOUND, f'地图不存在: {map_name}')
+            return self._load_tracks_doc(mdir)
+
+    def save_track(
+        self,
+        map_name: str,
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        *,
+        enabled: bool | None = None,
+        corridor_half_width: float | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            mdir = self._map_dir(map_name)
+            if not mdir.is_dir():
+                raise CommandError(ErrCode.NOT_FOUND, f'地图不存在: {map_name}')
+            cur = self._load_tracks_doc(mdir)
+            clean_nodes: list[dict[str, Any]] = []
+            valid_ids: set[str] = set()
+            for idx, item in enumerate(nodes or []):
+                if not isinstance(item, dict):
+                    raise CommandError(ErrCode.BAD_REQUEST, '轨道节点格式非法')
+                x = float(item['x'])
+                y = float(item['y'])
+                if not (math.isfinite(x) and math.isfinite(y)):
+                    raise CommandError(ErrCode.BAD_REQUEST, '轨道节点坐标必须有限')
+                nid = str(item.get('id') or f'n{idx}').strip() or f'n{idx}'
+                if nid in valid_ids:
+                    nid = f'{nid}_{idx}'
+                valid_ids.add(nid)
+                clean_nodes.append({'id': nid, 'x': round(x, 3), 'y': round(y, 3)})
+
+            clean_edges: list[dict[str, str]] = []
+            seen: set[tuple[str, str]] = set()
+            for item in edges or []:
+                if not isinstance(item, dict):
+                    continue
+                u = str(item.get('u', '')).strip()
+                v = str(item.get('v', '')).strip()
+                if not u or not v or u == v or u not in valid_ids or v not in valid_ids:
+                    continue
+                key = (u, v) if u < v else (v, u)
+                if key not in seen:
+                    seen.add(key)
+                    clean_edges.append({'u': u, 'v': v})
+
+            next_doc = {
+                'version': 1,
+                'enabled': cur['enabled'] if enabled is None else bool(enabled),
+                'corridor_half_width': (
+                    cur['corridor_half_width']
+                    if corridor_half_width is None
+                    else float(corridor_half_width)
+                ),
+                'nodes': clean_nodes,
+                'edges': clean_edges,
+            }
+            return self._save_tracks_doc(mdir, next_doc)
+
+    def set_track_mode(
+        self,
+        map_name: str,
+        enabled: bool,
+        corridor_half_width: float | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            mdir = self._map_dir(map_name)
+            if not mdir.is_dir():
+                raise CommandError(ErrCode.NOT_FOUND, f'地图不存在: {map_name}')
+            cur = self._load_tracks_doc(mdir)
+            cur['enabled'] = bool(enabled)
+            if corridor_half_width is not None:
+                cur['corridor_half_width'] = float(corridor_half_width)
+            return self._save_tracks_doc(mdir, cur)
+
+    def auto_generate_track(
+        self,
+        map_name: str,
+        *,
+        spacing: float = 0.75,
+        loop_connect_dist: float = 1.40,
+    ) -> dict[str, Any]:
+        with self._lock:
+            mdir = self._map_dir(map_name)
+            if not mdir.is_dir():
+                raise CommandError(ErrCode.NOT_FOUND, f'地图不存在: {map_name}')
+            cur = self._load_tracks_doc(mdir)
+            kf_xyz = read_keyframes_xyz(mdir / 'keyframes.txt')
+            points_doc = self._load_points_doc(mdir)
+            generated = self._build_track_from_keyframes(
+                kf_xyz,
+                points_doc,
+                spacing=max(0.35, min(2.0, float(spacing))),
+                loop_connect_dist=max(0.5, min(3.0, float(loop_connect_dist))),
+            )
+            generated['corridor_half_width'] = cur['corridor_half_width']
+            generated['enabled'] = True
+            return self._save_tracks_doc(mdir, generated)
+
+    def merge_recorded_track(
+        self,
+        map_name: str,
+        raw_points: list[list[float]],
+        *,
+        replace: bool = False,
+        spacing: float = 0.55,
+        snap_dist: float = 1.10,
+    ) -> dict[str, Any]:
+        with self._lock:
+            mdir = self._map_dir(map_name)
+            if not mdir.is_dir():
+                raise CommandError(ErrCode.NOT_FOUND, f'地图不存在: {map_name}')
+            if not raw_points or len(raw_points) < 2:
+                raise CommandError(ErrCode.BAD_REQUEST, '录轨点位不足（请移动机器人至少 0.6m 再保存）')
+
+            sampled: list[tuple[float, float]] = [(float(raw_points[0][0]), float(raw_points[0][1]))]
+            for pt in raw_points[1:]:
+                x, y = float(pt[0]), float(pt[1])
+                if math.hypot(x - sampled[-1][0], y - sampled[-1][1]) >= spacing:
+                    sampled.append((x, y))
+            last_x, last_y = float(raw_points[-1][0]), float(raw_points[-1][1])
+            if math.hypot(last_x - sampled[-1][0], last_y - sampled[-1][1]) >= 0.20:
+                sampled.append((last_x, last_y))
+            if len(sampled) < 2:
+                raise CommandError(ErrCode.BAD_REQUEST, '录轨位移过短，无法生成有效轨道边')
+
+            cur = self._load_tracks_doc(mdir)
+            nodes = [] if replace else list(cur['nodes'])
+            edges = [] if replace else list(cur['edges'])
+            existing_ids = {n['id'] for n in nodes}
+            seen_edges = {
+                (e['u'], e['v']) if e['u'] < e['v'] else (e['v'], e['u'])
+                for e in edges
+            }
+
+            def _alloc_id() -> str:
+                idx = len(nodes)
+                while f'n{idx}' in existing_ids:
+                    idx += 1
+                nid = f'n{idx}'
+                existing_ids.add(nid)
+                return nid
+
+            def _add_edge(u_id: str, v_id: str) -> None:
+                if u_id == v_id:
+                    return
+                key = (u_id, v_id) if u_id < v_id else (v_id, u_id)
+                if key not in seen_edges:
+                    seen_edges.add(key)
+                    edges.append({'u': u_id, 'v': v_id})
+
+            # 若追加到已有骨架，把新录首尾尽量吸附到附近已有节点形成无缝岔口/闭环
+            old_count = len(nodes)
+            chain_ids: list[str] = []
+            for k, (x, y) in enumerate(sampled):
+                snapped_id: str | None = None
+                if old_count > 0 and (k == 0 or k == len(sampled) - 1):
+                    best_d = snap_dist
+                    for old_nd in nodes[:old_count]:
+                        d = math.hypot(old_nd['x'] - x, old_nd['y'] - y)
+                        if d < best_d:
+                            best_d = d
+                            snapped_id = old_nd['id']
+                if snapped_id is not None:
+                    chain_ids.append(snapped_id)
+                else:
+                    nid = _alloc_id()
+                    nodes.append({'id': nid, 'x': round(x, 3), 'y': round(y, 3)})
+                    chain_ids.append(nid)
+
+            for idx in range(len(chain_ids) - 1):
+                _add_edge(chain_ids[idx], chain_ids[idx + 1])
+
+            # 若本次录轨自身走成闭环（首尾 <= snap_dist 且 >= 4 节点），自动闭合
+            if len(chain_ids) >= 4 and chain_ids[0] != chain_ids[-1]:
+                n0 = next(n for n in nodes if n['id'] == chain_ids[0])
+                n1 = next(n for n in nodes if n['id'] == chain_ids[-1])
+                if math.hypot(n0['x'] - n1['x'], n0['y'] - n1['y']) <= snap_dist:
+                    _add_edge(chain_ids[0], chain_ids[-1])
+
+            return self._save_tracks_doc(
+                mdir,
+                {
+                    'version': 1,
+                    'enabled': True,
+                    'corridor_half_width': cur['corridor_half_width'],
+                    'nodes': nodes,
+                    'edges': edges,
+                },
+            )

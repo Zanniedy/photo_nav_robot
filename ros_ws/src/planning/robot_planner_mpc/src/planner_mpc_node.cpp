@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <iomanip>
@@ -15,6 +16,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <sstream>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/empty.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -27,6 +29,7 @@
 #include "robot_planner_mpc/mpc_controller.hpp"
 #include "robot_planner_mpc/recovery_manager.hpp"
 #include "robot_planner_mpc/robot_footprint.hpp"
+#include "robot_planner_mpc/track_skeleton.hpp"
 
 namespace robot_planner_mpc {
 
@@ -108,6 +111,8 @@ public:
     }
     astar_cfg.static_obstacle_penalty = declare_parameter<double>("static_obstacle_penalty", 80.0);
     astar_cfg.esdf_proximity_weight = declare_parameter<double>("esdf_proximity_weight", 4.5);
+    astar_cfg.track_corridor_half_width = declare_parameter<double>("track_corridor_half_width", 0.75);
+    astar_cfg.track_attraction_weight = declare_parameter<double>("track_attraction_weight", 18.0);
     astar_cfg.local_horizon_m = declare_parameter<double>("local_horizon_m", 6.5);
     astar_cfg.segment_length_m = declare_parameter<double>("segment_length_m", 0.65);
     astar_cfg.max_segments = declare_parameter<int>("max_segments", 12);
@@ -131,6 +136,7 @@ public:
     minco_cfg.heading_eps = declare_parameter<double>("minco_heading_eps", 0.05);
     minco_cfg.rho_time = declare_parameter<double>("minco_rho_time", 0.20);
     minco_cfg.w_obs = declare_parameter<double>("minco_w_obs", 1500.0);
+    minco_cfg.w_track = declare_parameter<double>("minco_w_track", 35.0);
     minco_cfg.w_vel = declare_parameter<double>("minco_w_vel", 2000.0);
     minco_cfg.w_acc = declare_parameter<double>("minco_w_acc", 1500.0);
     minco_cfg.w_omega = declare_parameter<double>("minco_w_omega", 800.0);
@@ -173,12 +179,31 @@ public:
     recovery_.setConfig(rec_cfg);
 
     const std::string map_yaml = expandHome(map_yaml_raw);
+    const std::string tracks_json_param = expandHome(declare_parameter<std::string>("tracks_json_path", ""));
+    track_mode_enabled_ = declare_parameter<bool>("track_mode_default", true);
     if (!map_yaml.empty()) {
       std::string err;
       if (map_.loadStaticMapYaml(map_yaml, &err)) {
         RCLCPP_INFO(get_logger(), "[自研规划MPC] 已加载静态先验图(仅作软代价): %s", map_yaml.c_str());
       } else {
         RCLCPP_WARN(get_logger(), "[自研规划MPC] 静态先验图加载失败(%s)，将以纯实时激光ESDF模式运行", err.c_str());
+      }
+    }
+    tracks_json_path_ = tracks_json_param;
+    if (tracks_json_path_.empty() && !map_yaml.empty()) {
+      tracks_json_path_ = (std::filesystem::path(map_yaml).parent_path() / "tracks.json").string();
+    }
+    if (!tracks_json_path_.empty()) {
+      std::string terr;
+      if (track_.loadFromJsonFile(tracks_json_path_, &terr)) {
+        track_mode_enabled_ = track_.enabled();
+        auto ac = astar_.config();
+        ac.track_corridor_half_width = track_.corridorHalfWidth();
+        astar_.setConfig(ac);
+        RCLCPP_INFO(get_logger(),
+                    "[自研规划MPC] 已加载先验轨道骨架: %s (%zu节点, %zu边, 轨道模式=%s, 走廊半宽=%.2fm)",
+                    tracks_json_path_.c_str(), track_.nodes().size(), track_.edges().size(),
+                    track_mode_enabled_ ? "开启" : "关闭", track_.corridorHalfWidth());
       }
     }
 
@@ -196,6 +221,25 @@ public:
         goal_topic, 10, [this](const geometry_msgs::msg::PoseStamped::SharedPtr msg) { onGoal(*msg); });
     cancel_sub_ = create_subscription<std_msgs::msg::Empty>(
         cancel_topic, 10, [this](const std_msgs::msg::Empty::SharedPtr) { onCancel(); });
+    auto track_mode_qos = rclcpp::QoS(1).transient_local().reliable();
+    track_mode_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "/planning/track_mode", track_mode_qos,
+        [this](const std_msgs::msg::Bool::SharedPtr msg) {
+          const bool next = msg->data;
+          if (next != track_mode_enabled_) {
+            track_mode_enabled_ = next;
+            track_.setEnabled(next);
+            RCLCPP_INFO(get_logger(), "[自研规划MPC] 切换规划模式 -> %s",
+                        track_mode_enabled_ ? "轨道强吸附模式" : "自由规划模式");
+            if (has_goal_) {
+              has_traj_ = false;
+              blocked_since_ = -1.0;
+            }
+          }
+        });
+    tracks_reload_sub_ = create_subscription<std_msgs::msg::Empty>(
+        "/planning/tracks_reload", 10,
+        [this](const std_msgs::msg::Empty::SharedPtr) { reloadTrackSkeleton(true); });
     scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
         scan_topic, rclcpp::SensorDataQoS(),
         [this](const sensor_msgs::msg::LaserScan::SharedPtr msg) { onScan(*msg); });
@@ -210,11 +254,12 @@ public:
         std::chrono::duration_cast<std::chrono::milliseconds>(ctrl_period),
         [this]() { controlStep(); });
 
-    map_reload_timer_ = create_wall_timer(std::chrono::seconds(4), [this]() {
+    map_reload_timer_ = create_wall_timer(std::chrono::seconds(2), [this]() {
       std::string err;
       if (map_.reloadIfModified(&err)) {
         RCLCPP_INFO(get_logger(), "[自研规划MPC] 检测到 map.pgm 局部更新，已热重载静态软先验图");
       }
+      reloadTrackSkeleton(false);
     });
 
     RCLCPP_INFO(
@@ -480,24 +525,17 @@ private:
     return false;
   }
 
-  // 检查原地掉头时 30cm 偏心车尾朝指定方向旋转是否会扫碰近处实时障碍或盲区静态墙
+  // 检查原地对齐航向时接下来 15°~30° 旋转是否会立即扫碰实测近障（避免 60° 过度保守预测把宽走廊误判死锁）
   bool isTurnaroundSweepSafe(const Eigen::Vector2d& rpos, double ryaw, double dir_sign) const {
-    if (!map_.hasLocalEsdf() && !map_.hasStaticEsdf()) return true;
+    if (!map_.hasLocalEsdf()) return true;
     auto in_local = [&](double x, double y) { return map_.isInLocalEsdf(x, y); };
     auto query_local = [&](double x, double y) { return map_.queryDistance(x, y); };
-    auto in_static = [&](double x, double y) { return map_.isInStaticMap(x, y); };
-    auto query_static = [&](double x, double y) { return map_.queryStaticDistance(x, y); };
-    constexpr double kSpinGuardMargin = 0.03;
-    for (int step = 1; step <= 4; ++step) {
-      const double yaw_test = ryaw + dir_sign * (static_cast<double>(step) * 0.26);  // 15°..60°
+    constexpr double kSpinGuardMargin = 0.01;
+    for (int step = 1; step <= 2; ++step) {
+      const double yaw_test = ryaw + dir_sign * (static_cast<double>(step) * 0.26);  // 15°, 30°
       const double cy = std::cos(yaw_test);
       const double sy = std::sin(yaw_test);
-      if (map_.hasLocalEsdf() &&
-          !footprint_.isCollisionFree(rpos, cy, sy, kSpinGuardMargin, in_local, query_local)) {
-        return false;
-      }
-      if (map_.hasStaticEsdf() &&
-          !footprint_.isCollisionFree(rpos, cy, sy, 0.01, in_static, query_static)) {
+      if (!footprint_.isCollisionFree(rpos, cy, sy, kSpinGuardMargin, in_local, query_local)) {
         return false;
       }
     }
@@ -557,37 +595,69 @@ private:
     return false;
   }
 
+  void reloadTrackSkeleton(bool force) {
+    if (tracks_json_path_.empty()) return;
+    std::string terr;
+    const bool reloaded = force ? track_.loadFromJsonFile(tracks_json_path_, &terr)
+                                : track_.reloadIfModified(&terr);
+    if (reloaded) {
+      track_mode_enabled_ = track_.enabled();
+      auto ac = astar_.config();
+      ac.track_corridor_half_width = track_.corridorHalfWidth();
+      astar_.setConfig(ac);
+      RCLCPP_INFO(get_logger(),
+                  "[自研规划MPC] 已热重载先验轨道骨架: %zu节点, %zu边, 模式=%s, 走廊半宽=%.2fm",
+                  track_.nodes().size(), track_.edges().size(),
+                  track_mode_enabled_ ? "轨道" : "自由", track_.corridorHalfWidth());
+      if (has_goal_) {
+        has_traj_ = false;
+      }
+    }
+  }
+
   bool replanFrom(const Eigen::Vector2d& robot_pos, double robot_yaw, bool allow_tight) {
     const auto t0 = std::chrono::steady_clock::now();
-    const auto astar_res = astar_.plan(map_, robot_pos, goal_xy_, allow_tight, robot_yaw);
+
+    std::vector<Eigen::Vector2d> track_guide;
+    std::vector<Eigen::Vector2d> local_track_guide;
+    bool using_track = false;
+    if (track_mode_enabled_ && track_.hasEdges()) {
+      if (track_.planGuidePolyline(robot_pos, goal_xy_, track_guide, 0.25) &&
+          track_guide.size() >= 2) {
+        using_track = true;
+        // 仅截取滚动视界内的局部轨道供 MINCO 弹性回轨，保持 <1ms 极低 CPU 占用
+        const double max_arc = astar_.config().local_horizon_m + 1.5;
+        double arc = 0.0;
+        local_track_guide.push_back(track_guide.front());
+        for (size_t i = 1; i < track_guide.size(); ++i) {
+          arc += (track_guide[i] - track_guide[i - 1]).norm();
+          local_track_guide.push_back(track_guide[i]);
+          if (arc >= max_arc) break;
+        }
+      }
+    }
+
+    const auto astar_res = astar_.plan(
+        map_, robot_pos, goal_xy_, allow_tight, robot_yaw,
+        using_track ? &track_guide : nullptr);
     if (!astar_res.success || astar_res.waypoints.size() < 2) {
       return false;
     }
 
-    // 起始速度：若正在平滑衔接旧轨迹，沿新路径首段/旧轨迹切向融合，不把瞬时晃动的 ryaw 固化进新样条
+    // 起始速度：若路径首段与当前车头夹角 >=30°，车体会先原地对齐航向，
+    // 此时必须沿路径切向给温和初速，严禁把反向/侧向车头速度喂进 MINCO 导致开头甩出大回钩 (^)！
     const double v0_mag = std::clamp(cmd_v_, 0.0, mpc_.config().v_max);
-    double vel_yaw = robot_yaw;
-    if (astar_res.waypoints.size() >= 2) {
-      const Eigen::Vector2d d0 = astar_res.waypoints[1] - astar_res.waypoints[0];
-      if (d0.norm() > 1e-3) {
-        const double path_yaw = std::atan2(d0.y(), d0.x());
-        const double diff = DifferentialMpcController::wrapAngle(path_yaw - robot_yaw);
-        if (std::abs(diff) < 0.75) {
-          // 柔和向路径方向收敛，防止车体瞬时小偏角被 MINCO 放大成 S 弯
-          vel_yaw = DifferentialMpcController::wrapAngle(robot_yaw + 0.5 * diff);
-        }
-      }
-    }
-    Eigen::Vector2d start_vel(v0_mag * std::cos(vel_yaw), v0_mag * std::sin(vel_yaw));
-    // 若起车时几乎静止，沿首段方向给轻微平滑初速帮助 MINCO 航向稳定
-    if (v0_mag < 0.04) {
-      const Eigen::Vector2d d0 = astar_res.waypoints[1] - astar_res.waypoints[0];
-      if (d0.norm() > 1e-3) {
-        const Eigen::Vector2d dir0 = d0.normalized();
-        if (std::abs(DifferentialMpcController::wrapAngle(std::atan2(dir0.y(), dir0.x()) - robot_yaw)) <
-            turnaround_exit_rad_) {
-          start_vel = 0.08 * dir0;
-        }
+    Eigen::Vector2d start_vel = Eigen::Vector2d::Zero();
+    const Eigen::Vector2d d0 = astar_res.waypoints[1] - astar_res.waypoints[0];
+    if (d0.norm() > 1e-3) {
+      const Eigen::Vector2d dir0 = d0.normalized();
+      const double path_yaw = std::atan2(dir0.y(), dir0.x());
+      const double diff = DifferentialMpcController::wrapAngle(path_yaw - robot_yaw);
+      if (std::abs(diff) < 0.52 && v0_mag >= 0.05) {
+        const double vel_yaw = DifferentialMpcController::wrapAngle(robot_yaw + 0.5 * diff);
+        start_vel = Eigen::Vector2d(v0_mag * std::cos(vel_yaw), v0_mag * std::sin(vel_yaw));
+      } else {
+        start_vel = 0.08 * dir0;
       }
     }
 
@@ -601,7 +671,9 @@ private:
     }
 
     CubicTrajectory new_traj;
-    if (!minco_.optimize(map_, astar_res.waypoints, start_vel, end_vel, new_traj)) {
+    if (!minco_.optimize(
+            map_, astar_res.waypoints, start_vel, end_vel, new_traj,
+            (using_track && local_track_guide.size() >= 2) ? &local_track_guide : nullptr)) {
       return false;
     }
 
@@ -622,7 +694,8 @@ private:
                           .count();
     RCLCPP_INFO(
         get_logger(),
-        "[自研规划MPC] A*+MINCO三次优化完成: %d段 总时长=%.2fs 耗时=%.1fms%s",
+        "[自研规划MPC] %s A*+MINCO三次优化完成: %d段 总时长=%.2fs 耗时=%.1fms%s",
+        using_track ? "[轨道模式]" : "[自由模式]",
         traj_.numPieces(), traj_.totalDuration(), ms,
         used_tight_margin_ ? " [紧凑绕障]" : "");
     return true;
@@ -777,12 +850,21 @@ private:
       return;
     }
 
-    // 3. 检查首段目标是否真正在车体正后方 (>115°) —— 仅此时柔和掉头并在 <75° 提前切入同步弧线 MPC
+    // 3. 检查路径前向方向与车头夹角：>45° 时先原地对准航向到 <15° 再起步前行，绝不斜着蹭墙或静默死锁
     const double t_cur = std::clamp(traj_t_cursor_, 0.0, traj_.totalDuration());
-    const auto look = traj_.evaluate(std::min(traj_.totalDuration(), t_cur + 0.70), ryaw);
+    // 沿轨迹向前找至少 0.35m 处的瞄准点，确保瞄准走廊主方向
+    double t_aim = std::min(traj_.totalDuration(), t_cur + 1.0);
+    for (double dt_s = 0.35; dt_s <= 2.5; dt_s += 0.15) {
+      const double tc = std::min(traj_.totalDuration(), t_cur + dt_s);
+      if ((traj_.evaluate(tc, ryaw).pos - rpos).norm() >= 0.35 || tc >= traj_.totalDuration() - 1e-6) {
+        t_aim = tc;
+        break;
+      }
+    }
+    const auto look = traj_.evaluate(t_aim, ryaw);
     const Eigen::Vector2d to_look = look.pos - rpos;
     const double bearing_err =
-        (to_look.norm() > 0.15)
+        (to_look.norm() > 0.12)
             ? DifferentialMpcController::wrapAngle(std::atan2(to_look.y(), to_look.x()) - ryaw)
             : DifferentialMpcController::wrapAngle(look.yaw - ryaw);
 
@@ -792,33 +874,45 @@ private:
       if (turnaround_active_) {
         turnaround_active_ = false;
         mpc_.reset();
-        // 掉头退出后直接从当前空间投影点切入，不再同一周期重复重规划
+        // 对齐完成后直接从当前空间投影点切入，平滑起步
         traj_t_cursor_ = projectTimeOnTrajectory(rpos, traj_t_cursor_);
+        RCLCPP_INFO(get_logger(), "[原地对齐Yaw] 已对准路径方向 (偏差=%.1f°)，切入直行 MPC 跟踪",
+                    bearing_err * 57.2957795);
       }
     }
 
     if (turnaround_active_) {
       recovery_.resetStallWatch();
       double spin_sign = (bearing_err >= 0.0) ? 1.0 : -1.0;
+      double spin_wz = turnaround_wz_;
       if (!isTurnaroundSweepSafe(rpos, ryaw, spin_sign)) {
         if (isTurnaroundSweepSafe(rpos, ryaw, -spin_sign)) {
           spin_sign = -spin_sign;
         } else {
-          // 两侧原地甩尾都会扫碰近障：禁止硬转，优先尝试直线脱困或平缓刹停
-          if (!isRearBlocked(rpos, ryaw) && recovery_.shouldTriggerOnBlocked(recovery_.config().backup_trigger_delay, t_mono)) {
-            enterBackupRecovery(rpos, t_mono, "原地掉头甩尾空间不足");
-          } else {
-            publishStopAndClear(false);
+          // 两侧 15°~30° 均有实测近障：优先后退脱困腾空间，若后方也堵则低速蠕转尝试对准并打印日志，绝不静默卡死
+          if (!isRearBlocked(rpos, ryaw) && recovery_.canTrigger(t_mono)) {
+            enterBackupRecovery(rpos, t_mono, "原地对齐Yaw甩尾空间不足");
+            return;
           }
-          return;
+          spin_wz = 0.24;
+          RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), 1000,
+              "[原地对齐Yaw] 近障紧凑(偏差=%.1f°)，降速至 %.2frad/s 谨慎对齐",
+              bearing_err * 57.2957795, spin_wz);
         }
       }
+      // 接近目标航向 (<35°) 时按比例减速，防止冲过头来回摆
+      const double scale = std::clamp(std::abs(bearing_err) / 0.60, 0.55, 1.0);
       cmd_v_ = 0.0;
-      cmd_w_ = spin_sign * turnaround_wz_;
+      cmd_w_ = spin_sign * std::max(0.20, spin_wz * scale);
       geometry_msgs::msg::Twist tw;
       tw.linear.x = cmd_v_;
       tw.angular.z = cmd_w_;
       cmd_pub_->publish(tw);
+      RCLCPP_INFO_THROTTLE(
+          get_logger(), *get_clock(), 1000,
+          "[原地对齐Yaw] 偏差=%.1f° -> w_cmd=%.2f (实测w=%.2f)",
+          bearing_err * 57.2957795, cmd_w_, meas_w_);
       return;
     }
 
@@ -828,9 +922,10 @@ private:
     const auto mpc_out = mpc_.solve(traj_, t_eval, rx, ry, ryaw, cmd_v_, cmd_w_);
 
     cmd_v_ = mpc_out.v_cmd;
-    // 角速度输出轻度一阶阻尼并抑制过零抖动（行进中 <0.12 rad/s 直接归零，避免跨死区抽搐）
-    double filtered_w = 0.55 * mpc_out.w_cmd + 0.45 * cmd_w_;
-    if (cmd_v_ > 0.05 && std::abs(filtered_w) < 0.12 && std::abs(mpc_out.err.z()) < 0.14) {
+    // 角速度输出轻度一阶阻尼；仅当横/航向误差都很小时归零，避免吞掉真实纠偏指令导致偏线
+    double filtered_w = 0.60 * mpc_out.w_cmd + 0.40 * cmd_w_;
+    if (cmd_v_ > 0.05 && std::abs(filtered_w) < 0.07 &&
+        std::abs(mpc_out.err.y()) < 0.07 && std::abs(mpc_out.err.z()) < 0.09) {
       filtered_w = 0.0;
     }
     cmd_w_ = filtered_w;
@@ -880,6 +975,9 @@ private:
 
   RobotFootprint footprint_;
   GridEsdfMap map_;
+  TrackSkeleton track_;
+  std::string tracks_json_path_;
+  bool track_mode_enabled_ = true;
   AStarPlanner astar_;
   MincoS2Optimizer minco_;
   DifferentialMpcController mpc_;
@@ -897,6 +995,8 @@ private:
 
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
   rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr cancel_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr track_mode_sub_;
+  rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr tracks_reload_sub_;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
 

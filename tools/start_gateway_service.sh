@@ -100,9 +100,13 @@ get_clock_offset() {
 BOOT_OFFSET="$(get_clock_offset)"
 STOPPING=0
 CHILD_PID=""
+WATCHDOG_PID=""
 
 handle_signal() {
   STOPPING=1
+  if [ -n "$WATCHDOG_PID" ]; then
+    kill -TERM "$WATCHDOG_PID" 2>/dev/null || true
+  fi
   if [ -n "$CHILD_PID" ]; then
     kill -TERM "$CHILD_PID" 2>/dev/null || true
   fi
@@ -115,6 +119,14 @@ ros2 launch robot_remote mobile_gateway.launch.py \
   start_bridge:=true \
   confirm_chassis_io:=true &
 CHILD_PID=$!
+
+# 伴随启动轻量 MID-70 雷达断流自动保护守护脚本（掉线自动恢复/重拉）
+if [ -f "${HOME}/max_robot/lidar_watchdog.py" ]; then
+  python3 "${HOME}/max_robot/lidar_watchdog.py" \
+    --env-script "$ENV_FILE" \
+    --allow-service-restart &
+  WATCHDOG_PID=$!
+fi
 
 # 运行期时钟跳变看门狗：若离线开机后中途联网触发 NTP 大幅校时 (>30s)，自动优雅退出交由 systemd 重启
 while kill -0 "$CHILD_PID" 2>/dev/null; do
@@ -146,6 +158,9 @@ while kill -0 "$CHILD_PID" 2>/dev/null; do
 done
 
 set +e
+if [ -n "$WATCHDOG_PID" ]; then
+  kill -TERM "$WATCHDOG_PID" 2>/dev/null || true
+fi
 wait "$CHILD_PID"
 RC=$?
 set -e

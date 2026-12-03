@@ -23,9 +23,9 @@
     backend.gravity_sigma: 0.003      # 建图模式下关键帧 roll/pitch 跟随前端重力估计
     backend.max_speed: 3.0            # m/s，低速轮式底盘超 3m/s 即判定前端发散起飞并重置
 
-    # 观测验收
+    # 观测验收（适配玻璃/栏杆场景非平面点多、纯平面内点率偏低的特点，辅以高三维重合率护航）
     backend.nis_prob: 0.99
-    backend.min_inlier_ratio: 0.3
+    backend.min_inlier_ratio: 0.20
     backend.max_rmse: 0.12
     backend.reg.sigma_min: 0.1        # 配准观测每个方向标准差的下限（m）
     backend.reg.max_sigma: 0.3        # 标准差大于此值的方向视为不可观，不加约束
@@ -41,10 +41,10 @@
     backend.window: 100
     backend.degraded_to_suspect: 2
     backend.suspect_to_lost: 5
-    backend.reloc_min_inlier_ratio: 0.34
-    backend.reloc_min_map_overlap: 0.65
-    backend.manual_min_map_overlap: 0.55
-    backend.reloc_min_wall_inlier_ratio: 0.12
+    backend.reloc_min_inlier_ratio: 0.23
+    backend.reloc_min_map_overlap: 0.72
+    backend.manual_min_map_overlap: 0.60
+    backend.reloc_min_wall_inlier_ratio: 0.10
     backend.reloc_min_wall_inliers: 75
     backend.reloc_max_rmse: 0.075
     backend.reloc_sc_max_dist: 0.42

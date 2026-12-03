@@ -14,10 +14,18 @@ class MapCanvas extends StatefulWidget {
   final String? activeTargetId;
   final bool initialPoseMode;
   final bool markPointMode;
+  final bool trackModeEnabled;
+  final bool trackEditMode;
+  final TrackSkeletonData? trackOverride;
+  final String? selectedTrackNodeId;
+  final bool trackRecording;
+  final List<List<double>> trackRecordPoints;
   final Pose2D? pendingInitialPose;
   final void Function(WayPoint point)? onPointTap;
   final void Function(double worldX, double worldY)? onMapLongPress;
   final void Function(double worldX, double worldY)? onMapTapToMark;
+  final void Function(double worldX, double worldY)? onTrackTapWorld;
+  final void Function(String nodeId)? onTrackNodeTap;
   final void Function(double worldX, double worldY, double yaw)?
       onInitialPosePicked;
   final VoidCallback? onCancelInitialPoseMode;
@@ -32,10 +40,18 @@ class MapCanvas extends StatefulWidget {
     this.activeTargetId,
     this.initialPoseMode = false,
     this.markPointMode = false,
+    this.trackModeEnabled = true,
+    this.trackEditMode = false,
+    this.trackOverride,
+    this.selectedTrackNodeId,
+    this.trackRecording = false,
+    this.trackRecordPoints = const [],
     this.pendingInitialPose,
     this.onPointTap,
     this.onMapLongPress,
     this.onMapTapToMark,
+    this.onTrackTapWorld,
+    this.onTrackNodeTap,
     this.onInitialPosePicked,
     this.onCancelInitialPoseMode,
     this.onCancelMarkPointMode,
@@ -197,6 +213,30 @@ class _MapCanvasState extends State<MapCanvas> {
 
   void _handleTapUp(TapUpDetails details, Size canvasSize) {
     if (widget.initialPoseMode) return;
+    if (widget.trackEditMode) {
+      final track = widget.trackOverride ?? widget.mapData?.track;
+      final vp = _viewport;
+      final local = details.localPosition;
+      if (track != null && track.nodes.isNotEmpty) {
+        String? nearestId;
+        double bestDist = 26.0;
+        for (final nd in track.nodes) {
+          final sp = vp.worldToScreen(nd.x, nd.y, canvasSize);
+          final d = (sp - local).distance;
+          if (d < bestDist) {
+            bestDist = d;
+            nearestId = nd.id;
+          }
+        }
+        if (nearestId != null) {
+          widget.onTrackNodeTap?.call(nearestId);
+          return;
+        }
+      }
+      final w = vp.screenToWorld(local.dx, local.dy, canvasSize);
+      widget.onTrackTapWorld?.call(w.dx, w.dy);
+      return;
+    }
     if (widget.markPointMode) {
       final cb = widget.onMapTapToMark;
       if (cb != null) {
@@ -270,6 +310,12 @@ class _MapCanvasState extends State<MapCanvas> {
                   image: widget.mapImage,
                   robotPose: pose,
                   planPaths: widget.planPaths,
+                  track: widget.trackOverride ?? widget.mapData?.track,
+                  trackModeEnabled: widget.trackModeEnabled,
+                  trackEditMode: widget.trackEditMode,
+                  selectedTrackNodeId: widget.selectedTrackNodeId,
+                  trackRecording: widget.trackRecording,
+                  trackRecordPoints: widget.trackRecordPoints,
                   activeTargetId: widget.activeTargetId,
                   pendingInitialPose: widget.pendingInitialPose,
                   dragInitStartScreen: _dragInitStartScreen,
@@ -505,6 +551,12 @@ class _WorldFollowPainter extends CustomPainter {
   final ui.Image? image;
   final Pose2D robotPose;
   final PlanPathsData? planPaths;
+  final TrackSkeletonData? track;
+  final bool trackModeEnabled;
+  final bool trackEditMode;
+  final String? selectedTrackNodeId;
+  final bool trackRecording;
+  final List<List<double>> trackRecordPoints;
   final String? activeTargetId;
   final Pose2D? pendingInitialPose;
   final Offset? dragInitStartScreen;
@@ -516,6 +568,12 @@ class _WorldFollowPainter extends CustomPainter {
     required this.image,
     required this.robotPose,
     this.planPaths,
+    this.track,
+    this.trackModeEnabled = true,
+    this.trackEditMode = false,
+    this.selectedTrackNodeId,
+    this.trackRecording = false,
+    this.trackRecordPoints = const [],
     required this.activeTargetId,
     this.pendingInitialPose,
     this.dragInitStartScreen,
@@ -603,6 +661,111 @@ class _WorldFollowPainter extends CustomPainter {
         dstRect,
         Paint()..filterQuality = FilterQuality.none,
       );
+    }
+
+    // 0.5 绘制先验轨道骨架图层（半透明避障走廊带 + 中心铁轨线 + 节点）
+    final tr = track;
+    if (tr != null && tr.nodes.isNotEmpty) {
+      final nodeMap = {for (final n in tr.nodes) n.id: n};
+      final activeRail = trackModeEnabled || trackEditMode;
+      final corridorPx =
+          (2.0 * tr.corridorHalfWidth * viewport.pixelsPerMeter).clamp(6.0, 260.0);
+
+      if (tr.edges.isNotEmpty) {
+        final corridorPaint = Paint()
+          ..color = activeRail
+              ? const Color(0x1E00E5FF)
+              : const Color(0x0E90A4AE)
+          ..strokeWidth = corridorPx
+          ..strokeCap = StrokeCap.round
+          ..style = PaintingStyle.stroke;
+
+        final railPaint = Paint()
+          ..color = activeRail
+              ? (trackEditMode
+                  ? const Color(0xEE26E8FF)
+                  : const Color(0xBB26C6DA))
+              : const Color(0x5590A4AE)
+          ..strokeWidth = trackEditMode ? 3.2 : 2.2
+          ..strokeCap = StrokeCap.round
+          ..style = PaintingStyle.stroke;
+
+        for (final e in tr.edges) {
+          final nu = nodeMap[e.u];
+          final nv = nodeMap[e.v];
+          if (nu == null || nv == null) continue;
+          final su = viewport.worldToScreen(nu.x, nu.y, size);
+          final sv = viewport.worldToScreen(nv.x, nv.y, size);
+          canvas.drawLine(su, sv, corridorPaint);
+        }
+        for (final e in tr.edges) {
+          final nu = nodeMap[e.u];
+          final nv = nodeMap[e.v];
+          if (nu == null || nv == null) continue;
+          final su = viewport.worldToScreen(nu.x, nu.y, size);
+          final sv = viewport.worldToScreen(nv.x, nv.y, size);
+          canvas.drawLine(su, sv, railPaint);
+        }
+      }
+
+      // 轨道骨架节点（编辑模式下放大并高亮当前选中锚点）
+      for (final nd in tr.nodes) {
+        final sc = viewport.worldToScreen(nd.x, nd.y, size);
+        final isSel = trackEditMode && nd.id == selectedTrackNodeId;
+        final double r = trackEditMode ? (isSel ? 7.5 : 5.2) : 2.8;
+        canvas.drawCircle(
+          sc,
+          r,
+          Paint()
+            ..color = isSel
+                ? const Color(0xFFFFCA28)
+                : (activeRail
+                    ? const Color(0xDD80DEEA)
+                    : const Color(0x6690A4AE)),
+        );
+        if (trackEditMode) {
+          canvas.drawCircle(
+            sc,
+            r,
+            Paint()
+              ..color = isSel ? Colors.white : const Color(0xCC0D232A)
+              ..strokeWidth = isSel ? 2.0 : 1.2
+              ..style = PaintingStyle.stroke,
+          );
+        }
+      }
+    }
+
+    // 0.8 实时录轨预览折线（洋红高亮）
+    if (trackRecording && trackRecordPoints.isNotEmpty) {
+      final recPaint = Paint()
+        ..color = const Color(0xEEFF4081)
+        ..strokeWidth = 3.2
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..style = PaintingStyle.stroke;
+      if (trackRecordPoints.length >= 2) {
+        final rpath = Path();
+        final p0 = viewport.worldToScreen(
+          trackRecordPoints.first[0],
+          trackRecordPoints.first[1],
+          size,
+        );
+        rpath.moveTo(p0.dx, p0.dy);
+        for (int i = 1; i < trackRecordPoints.length; i++) {
+          final pi = viewport.worldToScreen(
+            trackRecordPoints[i][0],
+            trackRecordPoints[i][1],
+            size,
+          );
+          rpath.lineTo(pi.dx, pi.dy);
+        }
+        canvas.drawPath(rpath, recPaint);
+      }
+      for (final pt in trackRecordPoints) {
+        final sp = viewport.worldToScreen(pt[0], pt[1], size);
+        canvas.drawCircle(sp, 3.6, Paint()..color = const Color(0xFFFF80AB));
+      }
     }
 
     if (curMap != null) {

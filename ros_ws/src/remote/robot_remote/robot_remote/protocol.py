@@ -28,6 +28,11 @@ class Cmd(IntEnum):
     DELETE_ROUTE = 3005
     DELETE_MAP = 3006
     SET_INITIAL_POSE = 3007
+    SAVE_TRACK = 3008
+    AUTO_GEN_TRACK = 3009
+    SET_TRACK_MODE = 3010
+    START_TRACK_RECORD = 3011
+    STOP_TRACK_RECORD = 3012
     GOTO_POINT = 4001
     START_PATROL = 4002
     PAUSE_PATROL = 4003
@@ -189,6 +194,10 @@ def make_status(
     localized: bool,
     estopped: bool,
     task: dict[str, Any] | None,
+    *,
+    track_mode: bool = True,
+    track_recording: bool = False,
+    track_record_points: list[list[float]] | None = None,
 ) -> dict[str, Any]:
     pose_dict = None
     if pose is not None:
@@ -206,6 +215,9 @@ def make_status(
         'battery_pct': 100,
         'estopped': bool(estopped),
         'task': task,
+        'track_mode': bool(track_mode),
+        'track_recording': bool(track_recording),
+        'track_record_points': list(track_record_points or []),
     }
 
 
@@ -219,6 +231,7 @@ def make_map_frame(
     points: list[dict[str, Any]],
     home_point_id: str | None,
     routes: list[dict[str, Any]],
+    track: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         'type': 'map',
@@ -236,6 +249,13 @@ def make_map_frame(
         'points': points,
         'home_point_id': home_point_id,
         'routes': routes,
+        'track': track if track is not None else {
+            'version': 1,
+            'enabled': True,
+            'corridor_half_width': 0.75,
+            'nodes': [],
+            'edges': [],
+        },
     }
 
 

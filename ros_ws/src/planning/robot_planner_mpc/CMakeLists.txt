@@ -20,6 +20,7 @@ find_package(tf2_ros REQUIRED)
 
 add_library(robot_planner_mpc_core SHARED
   src/grid_esdf_map.cpp
+  src/track_skeleton.cpp
   src/astar_planner.cpp
   src/minco_s2.cpp
   src/mpc_controller.cpp
@@ -64,6 +65,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_recovery test/test_recovery.cpp)
   target_link_libraries(test_recovery robot_planner_mpc_core)
+
+  ament_add_gtest(test_track test/test_track.cpp)
+  target_link_libraries(test_track robot_planner_mpc_core)
 endif()
 
 ament_package()

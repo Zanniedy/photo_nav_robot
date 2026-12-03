@@ -72,7 +72,7 @@ public:
         //   默认表：转向是阶跃实测点；前进是旧线性模型 v=0.8(u-0.1) 取的点，待稳态实测替换
         vx_min_cmd_  = this->declare_parameter<double>("cmd_vx_min",      0.02);  // m/s
         wz_min_cmd_  = this->declare_parameter<double>("cmd_wz_min",      0.12);  // rad/s，原地转时低于此当 0（MPPI 小幅噪声）
-        wz_min_moving_ = this->declare_parameter<double>("cmd_wz_min_moving", 0.12);  // rad/s，低于 7°/s 的微小纠偏不触发硬件转向门槛，保持直行平稳
+        wz_min_moving_ = this->declare_parameter<double>("cmd_wz_min_moving", 0.08);  // rad/s，允许 0.08~0.15 rad/s 柔和纠偏正常生效，避免直行慢漂
         moving_v_full_ = this->declare_parameter<double>("cmd_moving_v_full", 0.10);  // m/s，前进速度到此值完全按"行进中"映射转向
         wz_u_moving_floor_ = this->declare_parameter<double>("cmd_wz_u_moving_floor", 0.155);  // 低于表首 u_first=0.17 启用柔和线性插值，避免每次小纠偏直接跳到 0.185 引发超调摆头
         u_max_       = this->declare_parameter<double>("cmd_u_max",       0.60);  // 限幅：~0.4m/s / ~2rad/s

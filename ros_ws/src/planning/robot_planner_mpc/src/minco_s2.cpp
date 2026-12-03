@@ -6,6 +6,7 @@
 #include <cmath>
 
 #include "robot_planner_mpc/lbfgs.hpp"
+#include "robot_planner_mpc/track_skeleton.hpp"
 
 namespace robot_planner_mpc {
 
@@ -240,7 +241,8 @@ double MincoS2Optimizer::evaluateObjectiveAndGrad(const GridEsdfMap& map,
                                                   const Eigen::Vector2d& vM,
                                                   int num_pieces,
                                                   const Eigen::VectorXd& x,
-                                                  Eigen::VectorXd& grad) const {
+                                                  Eigen::VectorXd& grad,
+                                                  const std::vector<Eigen::Vector2d>* track_guide) const {
   const int M = num_pieces;
   const int n_inner = M - 1;
   grad.setZero(2 * n_inner + M);
@@ -376,6 +378,16 @@ double MincoS2Optimizer::evaluateObjectiveAndGrad(const GridEsdfMap& map,
         }
       }
 
+      // (a2) 先验轨道弹性回轨势场（0.5 * w_track * ||pos - closest||^2，无障碍时稳贴轨道中心）
+      if (track_guide != nullptr && track_guide->size() >= 2 && cfg_.w_track > 0.0) {
+        Eigen::Vector2d closest = pos;
+        const double d_tr = TrackSkeleton::distanceAndClosestPoint(pos, *track_guide, &closest);
+        if (d_tr > 1e-6) {
+          phi += 0.5 * cfg_.w_track * d_tr * d_tr;
+          dphi_dp += cfg_.w_track * (pos - closest);
+        }
+      }
+
       // (b) 线速度上限惩罚（无量纲归一化 (v^2 - v_max^2) / v_max^2）
       if (cfg_.w_vel > 0.0 && v_sq > v_max_sq && v_max_sq > 1e-8) {
         const double viol = (v_sq - v_max_sq) / v_max_sq;
@@ -492,7 +504,8 @@ bool MincoS2Optimizer::optimize(const GridEsdfMap& map,
                                 const std::vector<Eigen::Vector2d>& waypoints,
                                 const Eigen::Vector2d& start_vel,
                                 const Eigen::Vector2d& end_vel,
-                                CubicTrajectory& out_traj) const {
+                                CubicTrajectory& out_traj,
+                                const std::vector<Eigen::Vector2d>* track_guide) const {
   if (waypoints.size() < 2) return false;
   const int M = static_cast<int>(waypoints.size()) - 1;
   const int n_inner = M - 1;
@@ -518,7 +531,7 @@ bool MincoS2Optimizer::optimize(const GridEsdfMap& map,
   lbfgs_cfg.f_rel_tol = 1e-6;
 
   auto obj_fn = [&](const Eigen::VectorXd& cur_x, Eigen::VectorXd& cur_g) -> double {
-    return evaluateObjectiveAndGrad(map, p0, start_vel, pM, end_vel, M, cur_x, cur_g);
+    return evaluateObjectiveAndGrad(map, p0, start_vel, pM, end_vel, M, cur_x, cur_g, track_guide);
   };
   lbfgsMinimize(x, obj_fn, lbfgs_cfg);
 

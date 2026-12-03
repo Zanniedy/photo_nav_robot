@@ -301,6 +301,13 @@ class MockAdapter:
     def clear_plan_paths(self) -> None:
         return None
 
+    def publish_track_mode(self, enabled: bool) -> None:
+        with self._lock:
+            self._track_mode = bool(enabled)
+
+    def publish_tracks_reload(self) -> None:
+        return None
+
     def get_diagnostics(self, active_group: str | None = None, estopped: bool = False) -> list[dict[str, Any]]:
         nav_active = active_group == 'navigation'
         nav_ready = self.is_nav_ready()

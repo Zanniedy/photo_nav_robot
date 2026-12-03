@@ -298,3 +298,102 @@ def test_diagnostics_frame_push_and_query(tmp_path):
             adp.close()
 
     asyncio.run(asyncio.wait_for(_run(), timeout=8.0))
+
+
+def test_prior_track_skeleton_full_lifecycle(tmp_path):
+    async def _run():
+        store = MapStore(tmp_path, SliceConfig(resolution=0.1))
+        sup = MockSupervisor()
+        adp = MockAdapter(sup)
+        disp = Dispatcher(store, sup, adp, GatewayConfig(maps_root=str(tmp_path)))
+        server = GatewayServer(
+            disp,
+            host='127.0.0.1',
+            port=0,
+            status_hz=10.0,
+            diagnostics_hz=0.5,
+            map_interval_s=1.0,
+        )
+        await server.start()
+        try:
+            url = f'ws://127.0.0.1:{server.bound_port}'
+            async with ws_connect(url) as ws:
+                await _recv_until(ws, lambda m: m.get('type') == 'status', timeout=2.0)
+
+                # 1. 建图并存图
+                assert (await _send_cmd(ws, Cmd.START_MAPPING, 'm1'))['ok'] is True
+                assert (await _send_cmd(ws, Cmd.RECORD_POINT, 'p1', {'name': 'A', 'x': 0.0, 'y': 0.0}))['ok'] is True
+                assert (await _send_cmd(ws, Cmd.RECORD_POINT, 'p2', {'name': 'B', 'x': 2.0, 'y': 0.0}))['ok'] is True
+                assert (await _send_cmd(ws, Cmd.SAVE_MAP, 's1', {'map_name': 'rail_map'}))['ok'] is True
+
+                # 2. 写入模拟建图 keyframes.txt（环形走廊）并测试一键自动生成骨架
+                kf_lines = ['# id time session x y z qx qy qz qw n']
+                ring = [
+                    (0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0),
+                    (3.0, 1.0), (3.0, 2.0), (2.0, 2.0), (1.0, 2.0),
+                    (0.0, 2.0), (0.0, 1.0), (0.1, 0.1),
+                ]
+                for i, (x, y) in enumerate(ring):
+                    kf_lines.append(f'{i} {10.0 + i} 0 {x} {y} 0 0 0 0 1 100')
+                (tmp_path / 'rail_map' / 'keyframes.txt').write_text('\n'.join(kf_lines) + '\n', encoding='utf-8')
+
+                ack_auto = await _send_cmd(ws, Cmd.AUTO_GEN_TRACK, 'ag1', {'map_name': 'rail_map'})
+                assert ack_auto['ok'] is True
+                tr = ack_auto['data']['track']
+                assert len(tr['nodes']) >= 6
+                assert len(tr['edges']) >= len(tr['nodes'])  # 包含自动闭环缝合边
+
+                # 3. 手动编辑保存骨架
+                ack_save = await _send_cmd(ws, Cmd.SAVE_TRACK, 'sv1', {
+                    'map_name': 'rail_map',
+                    'nodes': [
+                        {'id': 'a', 'x': 0.0, 'y': 0.0},
+                        {'id': 'b', 'x': 2.0, 'y': 0.0},
+                        {'id': 'c', 'x': 2.0, 'y': 2.0},
+                    ],
+                    'edges': [
+                        {'u': 'a', 'v': 'b'},
+                        {'u': 'b', 'v': 'c'},
+                    ],
+                    'corridor_half_width': 0.70,
+                })
+                assert ack_save['ok'] is True
+                assert len(ack_save['data']['track']['nodes']) == 3
+                assert ack_save['data']['track']['corridor_half_width'] == 0.7
+
+                # 4. 启动导航，确认 map 帧携带轨道，并测试轨道模式开关
+                ack_nav = await _send_cmd(ws, Cmd.START_NAV, 'n1', {'map_name': 'rail_map'})
+                assert ack_nav['ok'] is True
+                assert len(ack_nav['data']['map']['track']['edges']) == 2
+                await _recv_until(
+                    ws,
+                    lambda m: m.get('type') == 'status' and m.get('state') == 'NAV_READY',
+                    timeout=2.0,
+                )
+
+                ack_off = await _send_cmd(ws, Cmd.SET_TRACK_MODE, 'tm1', {'enabled': False})
+                assert ack_off['ok'] is True and ack_off['data']['enabled'] is False
+                st_off = (await _send_cmd(ws, Cmd.GET_STATUS, 'st1'))['data']
+                assert st_off['track_mode'] is False
+
+                ack_on = await _send_cmd(ws, Cmd.SET_TRACK_MODE, 'tm2', {'enabled': True})
+                assert ack_on['ok'] is True and ack_on['data']['enabled'] is True
+
+                # 5. 测试遥控/推车实时录轨并自动拼接进现有骨架
+                adp.publish_initial_pose(2.0, 2.0, 0.0)
+                ack_rec = await _send_cmd(ws, Cmd.START_TRACK_RECORD, 'r1')
+                assert ack_rec['ok'] is True and ack_rec['data']['recording'] is True
+                for px, py in [(2.5, 2.0), (3.2, 2.0), (4.0, 2.0)]:
+                    adp.publish_initial_pose(px, py, 0.0)
+                    disp.tick()
+                ack_stop = await _send_cmd(ws, Cmd.STOP_TRACK_RECORD, 'r2', {'save': True, 'replace': False})
+                assert ack_stop['ok'] is True and ack_stop['data']['saved'] is True
+                merged = ack_stop['data']['track']
+                assert len(merged['nodes']) >= 5
+                assert len(merged['edges']) >= 4
+        finally:
+            await server.stop()
+            adp.close()
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=8.0))
+
