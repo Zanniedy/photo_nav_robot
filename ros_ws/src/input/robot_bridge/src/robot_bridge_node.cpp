@@ -74,7 +74,7 @@ public:
         wz_min_cmd_  = this->declare_parameter<double>("cmd_wz_min",      0.12);  // rad/s，原地转时低于此当 0（MPPI 小幅噪声）
         wz_min_moving_ = this->declare_parameter<double>("cmd_wz_min_moving", 0.08);  // rad/s，允许 0.08~0.15 rad/s 柔和纠偏正常生效，避免直行慢漂
         moving_v_full_ = this->declare_parameter<double>("cmd_moving_v_full", 0.10);  // m/s，前进速度到此值完全按"行进中"映射转向
-        wz_u_moving_floor_ = this->declare_parameter<double>("cmd_wz_u_moving_floor", 0.155);  // 低于表首 u_first=0.17 启用柔和线性插值，避免每次小纠偏直接跳到 0.185 引发超调摆头
+        wz_u_moving_floor_ = this->declare_parameter<double>("cmd_wz_u_moving_floor", 0.06);  // 低于表首 u_first=0.17 柔和线性爬坡，杜绝小转向阶跃冲到 0.45+ rad/s
         u_max_       = this->declare_parameter<double>("cmd_u_max",       0.60);  // 限幅：~0.4m/s / ~2rad/s
         set_table(vx_table_, "vx",
             this->declare_parameter<std::vector<double>>("cmd_vx_table_u", {0.28, 0.60, 1.00}),
@@ -84,11 +84,11 @@ public:
             this->declare_parameter<std::vector<double>>("cmd_wz_table_v", {0.39, 0.50, 0.74, 1.68}), true);
         // 角速度闭环：陀螺 yaw_speed 反馈 PI，叠加在前馈上。陀螺超时（MCU 不报）自动退回纯前馈
         wz_closed_loop_ = this->declare_parameter<bool>  ("cmd_wz_closed_loop", true);
-        wz_pi_.kp       = this->declare_parameter<double>("cmd_wz_kp",          0.045); // u per rad/s（加快抑制过冲）
-        wz_pi_.ki       = this->declare_parameter<double>("cmd_wz_ki",          0.25);  // u per rad
+        wz_pi_.kp       = this->declare_parameter<double>("cmd_wz_kp",          0.075); // u per rad/s（100Hz 陀螺强力压住转向过冲）
+        wz_pi_.ki       = this->declare_parameter<double>("cmd_wz_ki",          0.30);  // u per rad
         wz_pi_.i_max    = this->declare_parameter<double>("cmd_wz_i_max",       0.12);  // u
-        wz_u_floor_     = this->declare_parameter<double>("cmd_wz_u_floor",     0.12);  // 原地转时闭环允许压到的最小 |u|
-        wz_moving_pi_floor_ = this->declare_parameter<double>("cmd_wz_moving_pi_floor", 0.120); // 允许陀螺 PI 在过冲时下压至 0.120 消除左右画龙
+        wz_u_floor_     = this->declare_parameter<double>("cmd_wz_u_floor",     0.06);  // 原地转超调时允许闭环压低
+        wz_moving_pi_floor_ = this->declare_parameter<double>("cmd_wz_moving_pi_floor", 0.02); // 允许陀螺 PI 在过冲时一路下压至 0.02 消除 2~4 倍角速度超调
         gyro_alpha_     = this->declare_parameter<double>("cmd_gyro_lpf_alpha", 0.5);   // 100Hz 下 EMA，只滤量化噪声，不要加滞后
         gyro_timeout_   = this->declare_parameter<double>("cmd_gyro_timeout",   0.2);   // s
         // 线速度：没有轮速，EKF 速度 10Hz、滞后约 0.3s，不做快环，只慢慢修正前馈增益 k（u = table(k·|v|)）
@@ -109,12 +109,12 @@ public:
         // 平滑：nav2 控制器 10Hz 输出是阶梯状的，这里以 tx_rate 做加速度 + 加加速度限制（S 曲线）后再换算摇杆量
         // （先限幅再过死区映射：起步直接跳过死区，不会因为慢慢爬坡而起步更迟）
         tx_rate_     = this->declare_parameter<double>("cmd_tx_rate",     50.0);  // Hz
-        vx_acc_      = this->declare_parameter<double>("cmd_vx_acc",      1.80);  // m/s²（实车标定：放宽底层保护，避免与 MINCO/MPC 双重滤波把 tau_v 拖到 0.64s）
-        vx_dec_      = this->declare_parameter<double>("cmd_vx_dec",      2.20);  // m/s²
-        wz_acc_      = this->declare_parameter<double>("cmd_wz_acc",      4.00);  // rad/s²
-        wz_dec_      = this->declare_parameter<double>("cmd_wz_dec",      5.00);  // rad/s²
-        vx_jerk_     = this->declare_parameter<double>("cmd_vx_jerk",     12.0);  // m/s³
-        wz_jerk_     = this->declare_parameter<double>("cmd_wz_jerk",     25.0);  // rad/s³
+        vx_acc_      = this->declare_parameter<double>("cmd_vx_acc",      0.85);  // m/s²（轻快且柔和的起步 S 曲线）
+        vx_dec_      = this->declare_parameter<double>("cmd_vx_dec",      1.15);  // m/s²
+        wz_acc_      = this->declare_parameter<double>("cmd_wz_acc",      1.50);  // rad/s²（柔和角加速度，消除猛甩头）
+        wz_dec_      = this->declare_parameter<double>("cmd_wz_dec",      2.00);  // rad/s²
+        vx_jerk_     = this->declare_parameter<double>("cmd_vx_jerk",     4.0);   // m/s³
+        wz_jerk_     = this->declare_parameter<double>("cmd_wz_jerk",     6.0);   // rad/s³
         // ROS angular.z>0 = 左转(逆时针)。实测 MCU Wz>0 → 顺时针（MCU yaw 增大、scan 匹配 -13°），取 -1
         cmd_wz_sign_ = static_cast<float>(this->declare_parameter<double>("cmd_wz_sign", -1.0));
         // 静止判定 / 漂移估计

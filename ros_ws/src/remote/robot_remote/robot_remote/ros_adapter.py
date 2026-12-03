@@ -11,7 +11,7 @@ import numpy as np
 import rclpy
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Path as RosPath
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
@@ -150,10 +150,10 @@ class RosAdapter:
 
         self._save_client = self.node.create_client(Trigger, '/zhao_lio/backend/save_map')
 
-        self._executor: MultiThreadedExecutor | None = None
+        self._executor: SingleThreadedExecutor | None = None
         self._spin_thread: threading.Thread | None = None
         if spin_in_background:
-            self._executor = MultiThreadedExecutor(num_threads=2, context=context)
+            self._executor = SingleThreadedExecutor(context=context)
             self._executor.add_node(self.node)
             self._spin_thread = threading.Thread(target=self._executor.spin, daemon=True)
             self._spin_thread.start()

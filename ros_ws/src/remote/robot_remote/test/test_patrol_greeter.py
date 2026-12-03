@@ -172,3 +172,64 @@ def test_patrol_greeter_timeout_and_cancel_emits_interaction_events():
     assert greeter.state == 'idle'
     assert runner.resumed == 1
     assert any(ev == 'interaction_finished' and p['status'] == 'timeout' for ev, p in events)
+
+
+def test_patrol_greeter_faces_off_axis_person_and_ignores_stale_goal_callback():
+    import math
+
+    now = [10.0]
+    adapter = _FakeAdapter()
+    runner = _FakeRunner()
+    voice = _FakeVoice()
+    events = []
+    cfg = GreetConfig(
+        detect_distance=4.5,
+        greet_distance=2.0,
+        approach_distance=1.5,
+        wait_for_external=True,
+    )
+    greeter = PatrolGreeter(
+        adapter,
+        runner,
+        cfg=cfg,
+        on_event=lambda e, p: events.append((e, p)),
+        clock=lambda: now[0],
+        voice=voice,
+    )
+
+    # 1. 看到 3.5m 处的人 -> 发送第 1 个靠近目标
+    adapter.pose = (0.0, 0.0, 0.0)
+    adapter.person_state = (10.0, {'tracks': [{'id': 12, 'x': 3.5, 'y': 0.0, 'face_age': 0.1}]})
+    greeter.tick(patrol_active=True, nav_ready=True)
+    assert greeter.state == 'approaching'
+    first_done_cb = adapter.goals[0][3]
+
+    # 2. 人移动 1.0m -> 触发重发第 2 个目标；此时旧目标延迟回调 cancel 不得误杀当前靠近
+    now[0] = 12.5
+    adapter.person_state = (12.5, {'tracks': [{'id': 12, 'x': 3.5, 'y': 1.0, 'face_age': 0.1}]})
+    greeter.tick(patrol_active=False, nav_ready=True)
+    assert len(adapter.goals) == 2
+    first_done_cb(False, 'canceled')
+    greeter.tick(patrol_active=False, nav_ready=True)
+    assert greeter.state == 'approaching'
+
+    # 3. 到达人面前 1.5m，但车头 yaw=0 而人在左前方 45° -> 先进入 facing 原地左转对准
+    now[0] = 15.0
+    adapter.pose = (2.4, 0.0, 0.0)
+    adapter.person_state = (15.0, {'tracks': [{'id': 12, 'x': 3.5, 'y': 1.1, 'face_age': 0.1}]})
+    greeter.tick(patrol_active=False, nav_ready=True)
+    assert greeter.state == 'facing'
+    assert adapter.gated_cmds[-1][0] == 0.0 and adapter.gated_cmds[-1][1] > 0.0
+    assert len(adapter.led_texts) == 0
+
+    # 4. 车头转到正对人 (~45°) -> 刹停、亮 LED、播语音、触发 interaction_ready
+    now[0] = 16.0
+    adapter.pose = (2.4, 0.0, math.radians(43.0))
+    adapter.person_state = (16.0, {'tracks': [{'id': 12, 'x': 3.5, 'y': 1.1, 'face_age': 0.1}]})
+    greeter.tick(patrol_active=False, nav_ready=True)
+    assert greeter.state == 'waiting_external'
+    assert adapter.gated_cmds[-1] == (0.0, 0.0)
+    assert len(adapter.led_texts) == 1
+    assert voice.played == ['greet']
+    assert any(ev == 'interaction_ready' for ev, _ in events)
+

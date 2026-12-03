@@ -115,11 +115,16 @@ fi
 echo "=== [5/5] 运行 Flutter 单元测试并编译 Release APK ==="
 cd "$APP_DIR"
 BUILD_ID="$(date +%Y%m%d_%H%M%S)"
+BUILD_NAME="1.0.${BUILD_ID}"
+BUILD_NUM="$(( $(date +%s) / 10 ))"
 flutter pub get
 flutter test
-flutter build apk --release --dart-define="APP_BUILD_ID=$BUILD_ID"
+flutter build apk --release \
+  --build-name="$BUILD_NAME" \
+  --build-number="$BUILD_NUM" \
+  --dart-define="APP_BUILD_ID=$BUILD_ID"
 
 cp -f "$APP_DIR/build/app/outputs/flutter-apk/app-release.apk" "$REPO_ROOT/Max_robot.apk"
 printf '%s\n' "$BUILD_ID" > "$REPO_ROOT/Max_robot.apk.version"
 ls -lh "$REPO_ROOT/Max_robot.apk" "$REPO_ROOT/Max_robot.apk.version"
-echo "=== APK 构建成功 (build=$BUILD_ID): $REPO_ROOT/Max_robot.apk ==="
+echo "=== APK 构建成功 (versionName=$BUILD_NAME versionCode=$BUILD_NUM build=$BUILD_ID): $REPO_ROOT/Max_robot.apk ==="

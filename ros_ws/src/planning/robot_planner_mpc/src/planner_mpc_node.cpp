@@ -163,9 +163,10 @@ public:
     mpc_cfg.tau_w = declare_parameter<double>("mpc_tau_w", 0.08);
     mpc_.setConfig(mpc_cfg);
 
-    turnaround_enter_rad_ = declare_parameter<double>("turnaround_enter_rad", 2.00);
-    turnaround_exit_rad_ = declare_parameter<double>("turnaround_exit_rad", 1.31);
-    turnaround_wz_ = declare_parameter<double>("turnaround_wz", 0.46);
+    turnaround_enter_rad_ = declare_parameter<double>("turnaround_enter_rad", 1.05);
+    turnaround_exit_rad_ = declare_parameter<double>("turnaround_exit_rad", 0.22);
+    turnaround_wz_ = declare_parameter<double>("turnaround_wz", 0.30);
+    control_delay_s_ = std::clamp(declare_parameter<double>("control_delay_s", 0.25), 0.0, 0.50);
 
     RecoveryConfig rec_cfg;
     rec_cfg.backup_distance = declare_parameter<double>("backup_distance", 0.30);
@@ -467,6 +468,8 @@ private:
     traj_t_cursor_ = 0.0;
     blocked_frames_ = 0;
     turnaround_active_ = false;
+    turnaround_spin_sign_ = 0.0;
+    turnaround_start_mono_ = -1.0;
     blocked_since_ = -1.0;
     needs_stop_flush_ = false;
     mpc_.reset();
@@ -488,6 +491,8 @@ private:
     traj_t_cursor_ = 0.0;
     blocked_frames_ = 0;
     turnaround_active_ = false;
+    turnaround_spin_sign_ = 0.0;
+    turnaround_start_mono_ = -1.0;
     blocked_since_ = -1.0;
     needs_stop_flush_ = true;
     mpc_.reset();
@@ -548,6 +553,8 @@ private:
     traj_t_cursor_ = 0.0;
     blocked_frames_ = 0;
     turnaround_active_ = false;
+    turnaround_spin_sign_ = 0.0;
+    turnaround_start_mono_ = -1.0;
     mpc_.reset();
     RCLCPP_WARN(get_logger(),
                 "[自研规划MPC] 触发脱困机制(%s)：直线后退 %.2fm (第 %d/%d 次)",
@@ -783,7 +790,7 @@ private:
     }
     const double t_traj = has_traj_ ? traj_t_cursor_ : 0.0;
     bool need_replan = !has_traj_;
-    if (has_traj_) {
+    if (has_traj_ && !turnaround_active_) {
       const auto ref_now = traj_.evaluate(t_traj, ryaw);
       const double pos_err = (ref_now.pos - rpos).norm();
       const double rem_t = traj_.totalDuration() - t_traj;
@@ -850,59 +857,96 @@ private:
       return;
     }
 
-    // 3. 检查路径前向方向与车头夹角：>45° 时先原地对准航向到 <15° 再起步前行，绝不斜着蹭墙或静默死锁
+    // 2.8 纯延迟状态前向预测（Smith Predictor 思想）：
+    // 针对串口通信 + MCU 执行总滞后 (~0.25s)，先用当前实测与上帧指令的融合速度前推位姿，
+    // 让 MPC 与原地对齐基于「指令真正传到车轮那一刻的预测状态」做决策，彻底消除延迟引发的过度纠偏与左右摇摆
+    const double v_eff = 0.65 * meas_v_ + 0.35 * cmd_v_;
+    const double w_eff = 0.65 * meas_w_ + 0.35 * cmd_w_;
+    const double pred_yaw = DifferentialMpcController::wrapAngle(ryaw + w_eff * control_delay_s_);
+    const double mid_yaw = DifferentialMpcController::wrapAngle(ryaw + 0.5 * w_eff * control_delay_s_);
+    const double pred_x = rx + v_eff * std::cos(mid_yaw) * control_delay_s_;
+    const double pred_y = ry + v_eff * std::sin(mid_yaw) * control_delay_s_;
+    const Eigen::Vector2d pred_pos(pred_x, pred_y);
+
+    // 3. 检查路径前向方向与车头夹角：>60° 时先原地对准航向到 <13° 再起步前行，并用预测航向提前收手防甩过头
     const double t_cur = std::clamp(traj_t_cursor_, 0.0, traj_.totalDuration());
-    // 沿轨迹向前找至少 0.35m 处的瞄准点，确保瞄准走廊主方向
-    double t_aim = std::min(traj_.totalDuration(), t_cur + 1.0);
-    for (double dt_s = 0.35; dt_s <= 2.5; dt_s += 0.15) {
+    // 沿轨迹向前找至少 0.45m 处的瞄准点，确保瞄准走廊主方向
+    double t_aim = std::min(traj_.totalDuration(), t_cur + 1.2);
+    for (double dt_s = 0.40; dt_s <= 2.5; dt_s += 0.15) {
       const double tc = std::min(traj_.totalDuration(), t_cur + dt_s);
-      if ((traj_.evaluate(tc, ryaw).pos - rpos).norm() >= 0.35 || tc >= traj_.totalDuration() - 1e-6) {
+      if ((traj_.evaluate(tc, pred_yaw).pos - pred_pos).norm() >= 0.45 || tc >= traj_.totalDuration() - 1e-6) {
         t_aim = tc;
         break;
       }
     }
-    const auto look = traj_.evaluate(t_aim, ryaw);
-    const Eigen::Vector2d to_look = look.pos - rpos;
-    const double bearing_err =
+    const auto look = traj_.evaluate(t_aim, pred_yaw);
+    const Eigen::Vector2d to_look = look.pos - pred_pos;
+    const double bearing_err_raw =
         (to_look.norm() > 0.12)
             ? DifferentialMpcController::wrapAngle(std::atan2(to_look.y(), to_look.x()) - ryaw)
             : DifferentialMpcController::wrapAngle(look.yaw - ryaw);
+    const double bearing_err_pred =
+        (to_look.norm() > 0.12)
+            ? DifferentialMpcController::wrapAngle(std::atan2(to_look.y(), to_look.x()) - pred_yaw)
+            : DifferentialMpcController::wrapAngle(look.yaw - pred_yaw);
 
-    if (std::abs(bearing_err) > turnaround_enter_rad_) {
+    if (!turnaround_active_ &&
+        std::abs(bearing_err_raw) > turnaround_enter_rad_ &&
+        std::abs(bearing_err_pred) > turnaround_enter_rad_ * 0.85) {
       turnaround_active_ = true;
-    } else if (std::abs(bearing_err) < turnaround_exit_rad_) {
-      if (turnaround_active_) {
-        turnaround_active_ = false;
-        mpc_.reset();
-        // 对齐完成后直接从当前空间投影点切入，平滑起步
-        traj_t_cursor_ = projectTimeOnTrajectory(rpos, traj_t_cursor_);
-        RCLCPP_INFO(get_logger(), "[原地对齐Yaw] 已对准路径方向 (偏差=%.1f°)，切入直行 MPC 跟踪",
-                    bearing_err * 57.2957795);
+      turnaround_start_mono_ = t_mono;
+      // 进入原地掉头时一次性锁定旋转方向，掉头完成前严禁反转（彻底消除狭窄走廊左右来回摇头死锁）
+      const double pref_sign = (bearing_err_pred >= 0.0) ? 1.0 : -1.0;
+      if (isTurnaroundSweepSafe(rpos, ryaw, pref_sign)) {
+        turnaround_spin_sign_ = pref_sign;
+      } else if (isTurnaroundSweepSafe(rpos, ryaw, -pref_sign)) {
+        turnaround_spin_sign_ = -pref_sign;
+      } else {
+        turnaround_spin_sign_ = pref_sign;
       }
+      RCLCPP_INFO(get_logger(), "[原地对齐Yaw] 进入原地掉头 (偏差=%.1f°)，锁定旋转方向=%s",
+                  bearing_err_raw * 57.2957795, turnaround_spin_sign_ > 0.0 ? "左转(+)" : "右转(-)");
+    } else if (turnaround_active_ && std::abs(bearing_err_pred) < turnaround_exit_rad_) {
+      turnaround_active_ = false;
+      turnaround_spin_sign_ = 0.0;
+      turnaround_start_mono_ = -1.0;
+      mpc_.reset();
+      cmd_w_ = 0.0;
+      // 对齐完成后直接从当前空间投影点切入，平滑起步
+      traj_t_cursor_ = projectTimeOnTrajectory(rpos, traj_t_cursor_);
+      RCLCPP_INFO(get_logger(), "[原地对齐Yaw] 预测已对准路径方向 (现=%.1f° 预=%.1f°)，提前收手切入直行 MPC",
+                  bearing_err_raw * 57.2957795, bearing_err_pred * 57.2957795);
     }
 
     if (turnaround_active_) {
       recovery_.resetStallWatch();
-      double spin_sign = (bearing_err >= 0.0) ? 1.0 : -1.0;
+      if (turnaround_spin_sign_ == 0.0) {
+        turnaround_spin_sign_ = (bearing_err_pred >= 0.0) ? 1.0 : -1.0;
+      }
+      // 掉头超时保护（>9s 仍未完成）：优先后退腾空间，避免在极窄死角原地空转
+      if (turnaround_start_mono_ > 0.0 && (t_mono - turnaround_start_mono_) > 9.0) {
+        if (!isRearBlocked(rpos, ryaw) && recovery_.canTrigger(t_mono)) {
+          enterBackupRecovery(rpos, t_mono, "原地对齐Yaw超时腾空间");
+          return;
+        }
+        turnaround_start_mono_ = t_mono;
+      }
+      const double spin_sign = turnaround_spin_sign_;
       double spin_wz = turnaround_wz_;
       if (!isTurnaroundSweepSafe(rpos, ryaw, spin_sign)) {
-        if (isTurnaroundSweepSafe(rpos, ryaw, -spin_sign)) {
-          spin_sign = -spin_sign;
-        } else {
-          // 两侧 15°~30° 均有实测近障：优先后退脱困腾空间，若后方也堵则低速蠕转尝试对准并打印日志，绝不静默卡死
-          if (!isRearBlocked(rpos, ryaw) && recovery_.canTrigger(t_mono)) {
-            enterBackupRecovery(rpos, t_mono, "原地对齐Yaw甩尾空间不足");
-            return;
-          }
-          spin_wz = 0.24;
-          RCLCPP_WARN_THROTTLE(
-              get_logger(), *get_clock(), 1000,
-              "[原地对齐Yaw] 近障紧凑(偏差=%.1f°)，降速至 %.2frad/s 谨慎对齐",
-              bearing_err * 57.2957795, spin_wz);
+        // 严禁在此处翻转 spin_sign 造成正反摇头！空间紧凑时仅在后方空旷才退一步，否则保持锁定方向低速完成转弯
+        if (!isRearBlocked(rpos, ryaw) && recovery_.canTrigger(t_mono)) {
+          enterBackupRecovery(rpos, t_mono, "原地对齐Yaw甩尾空间不足");
+          return;
         }
+        spin_wz = 0.26;
+        RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 1000,
+            "[原地对齐Yaw] 走廊紧凑(偏差=%.1f°)，保持锁定方向以 %.2frad/s 稳步转完",
+            bearing_err_pred * 57.2957795, spin_wz);
       }
-      // 接近目标航向 (<35°) 时按比例减速，防止冲过头来回摆
-      const double scale = std::clamp(std::abs(bearing_err) / 0.60, 0.55, 1.0);
+      // 接近目标航向 (<40°) 时按预测误差比例减速，提前收手防止冲过头来回摆
+      const double scale = std::clamp(std::abs(bearing_err_pred) / 0.70, 0.55, 1.0);
       cmd_v_ = 0.0;
       cmd_w_ = spin_sign * std::max(0.20, spin_wz * scale);
       geometry_msgs::msg::Twist tw;
@@ -911,21 +955,24 @@ private:
       cmd_pub_->publish(tw);
       RCLCPP_INFO_THROTTLE(
           get_logger(), *get_clock(), 1000,
-          "[原地对齐Yaw] 偏差=%.1f° -> w_cmd=%.2f (实测w=%.2f)",
-          bearing_err * 57.2957795, cmd_w_, meas_w_);
+          "[原地对齐Yaw] 现=%.1f° 预=%.1f° -> w_cmd=%.2f (实测w=%.2f)",
+          bearing_err_raw * 57.2957795, bearing_err_pred * 57.2957795, cmd_w_, meas_w_);
       return;
     }
 
     // 4. 误差态 LTV-MPC 同步求解 (v, w) 追踪空间投影前瞻点 MINCO (p, v, a, yaw, w, alpha)
-    // 低速 0.20m/s 下取 0.35s (~7cm) 前瞻，兼顾弯道跟线与相位阻尼，防止贴脸微噪触发左右摆头
-    const double t_eval = std::min(traj_.totalDuration(), traj_t_cursor_ + 0.35);
-    const auto mpc_out = mpc_.solve(traj_, t_eval, rx, ry, ryaw, cmd_v_, cmd_w_);
+    // 使用延迟补偿后的预测位姿 (pred_x, pred_y, pred_yaw) 求解，前瞻 t_eval 同步前移 control_delay_s_
+    const double t_eval = std::min(traj_.totalDuration(), traj_t_cursor_ + 0.35 + control_delay_s_);
+    const auto mpc_out = mpc_.solve(traj_, t_eval, pred_x, pred_y, pred_yaw, cmd_v_, cmd_w_);
 
     cmd_v_ = mpc_out.v_cmd;
-    // 角速度输出轻度一阶阻尼；仅当横/航向误差都很小时归零，避免吞掉真实纠偏指令导致偏线
-    double filtered_w = 0.60 * mpc_out.w_cmd + 0.40 * cmd_w_;
-    if (cmd_v_ > 0.05 && std::abs(filtered_w) < 0.07 &&
-        std::abs(mpc_out.err.y()) < 0.07 && std::abs(mpc_out.err.z()) < 0.09) {
+    // 角速度输出一阶低通阻尼 + 斜率限幅，彻底杜绝通信延迟下左右来回甩头
+    const double dt_ctrl = 1.0 / std::max(5.0, control_rate_);
+    const double max_dw = 0.65 * dt_ctrl;
+    double target_w = 0.45 * mpc_out.w_cmd + 0.55 * cmd_w_;
+    double filtered_w = cmd_w_ + std::clamp(target_w - cmd_w_, -max_dw, max_dw);
+    if (cmd_v_ > 0.05 && std::abs(filtered_w) < 0.08 &&
+        std::abs(mpc_out.err.y()) < 0.08 && std::abs(mpc_out.err.z()) < 0.12) {
       filtered_w = 0.0;
     }
     cmd_w_ = filtered_w;
@@ -969,9 +1016,10 @@ private:
   double local_esdf_res_ = 0.05;
   double local_obstacle_memory_s_ = 8.0;
   bool local_obstacle_raycast_clear_ = true;
-  double turnaround_enter_rad_ = 2.00;
-  double turnaround_exit_rad_ = 1.31;
-  double turnaround_wz_ = 0.46;
+  double turnaround_enter_rad_ = 1.05;
+  double turnaround_exit_rad_ = 0.22;
+  double turnaround_wz_ = 0.30;
+  double control_delay_s_ = 0.25;
 
   RobotFootprint footprint_;
   GridEsdfMap map_;
@@ -1013,6 +1061,8 @@ private:
   bool reaches_final_goal_ = false;
   bool used_tight_margin_ = false;
   bool turnaround_active_ = false;
+  double turnaround_spin_sign_ = 0.0;
+  double turnaround_start_mono_ = -1.0;
   bool needs_stop_flush_ = false;
   double blocked_since_ = -1.0;
   double last_replan_mono_ = 0.0;

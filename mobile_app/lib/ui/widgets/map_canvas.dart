@@ -26,6 +26,11 @@ class MapCanvas extends StatefulWidget {
   final void Function(double worldX, double worldY)? onMapTapToMark;
   final void Function(double worldX, double worldY)? onTrackTapWorld;
   final void Function(String nodeId)? onTrackNodeTap;
+  final void Function(String uId, String vId, double worldX, double worldY)?
+      onTrackEdgeTap;
+  final void Function(String nodeId)? onTrackNodeDragStart;
+  final void Function(String nodeId, double worldX, double worldY)?
+      onTrackNodeMoved;
   final void Function(double worldX, double worldY, double yaw)?
       onInitialPosePicked;
   final VoidCallback? onCancelInitialPoseMode;
@@ -52,6 +57,9 @@ class MapCanvas extends StatefulWidget {
     this.onMapTapToMark,
     this.onTrackTapWorld,
     this.onTrackNodeTap,
+    this.onTrackEdgeTap,
+    this.onTrackNodeDragStart,
+    this.onTrackNodeMoved,
     this.onInitialPosePicked,
     this.onCancelInitialPoseMode,
     this.onCancelMarkPointMode,
@@ -77,6 +85,10 @@ class _MapCanvasState extends State<MapCanvas> {
   Offset? _dragInitStartScreen;
   Offset? _dragInitCurrentScreen;
   bool _dragInitCancelledByZoom = false;
+
+  // 轨道编辑模式：单指直接按住节点拖拽微调位置
+  String? _draggingTrackNodeId;
+  bool _draggingTrackNodeNotified = false;
 
   @override
   void didUpdateWidget(covariant MapCanvas oldWidget) {
@@ -121,9 +133,60 @@ class _MapCanvasState extends State<MapCanvas> {
     });
   }
 
-  void _onScaleStart(ScaleStartDetails details) {
+  String? _hitTestTrackNode(Offset local, Size canvasSize, {double maxPx = 24.0}) {
+    final track = widget.trackOverride ?? widget.mapData?.track;
+    if (track == null || track.nodes.isEmpty) return null;
+    final vp = _viewport;
+    String? nearestId;
+    double bestDist = maxPx;
+    for (final nd in track.nodes) {
+      final sp = vp.worldToScreen(nd.x, nd.y, canvasSize);
+      final d = (sp - local).distance;
+      if (d < bestDist) {
+        bestDist = d;
+        nearestId = nd.id;
+      }
+    }
+    return nearestId;
+  }
+
+  ({String u, String v, Offset projScreen})? _hitTestTrackEdge(
+    Offset local,
+    Size canvasSize, {
+    double maxPx = 18.0,
+  }) {
+    final track = widget.trackOverride ?? widget.mapData?.track;
+    if (track == null || track.edges.isEmpty) return null;
+    final nodeMap = {for (final n in track.nodes) n.id: n};
+    final vp = _viewport;
+    ({String u, String v, Offset projScreen})? best;
+    double bestDist = maxPx;
+    for (final e in track.edges) {
+      final nu = nodeMap[e.u];
+      final nv = nodeMap[e.v];
+      if (nu == null || nv == null) continue;
+      final su = vp.worldToScreen(nu.x, nu.y, canvasSize);
+      final sv = vp.worldToScreen(nv.x, nv.y, canvasSize);
+      final seg = sv - su;
+      final len2 = seg.dx * seg.dx + seg.dy * seg.dy;
+      if (len2 < 1e-3) continue;
+      final t = ((local.dx - su.dx) * seg.dx + (local.dy - su.dy) * seg.dy) / len2;
+      if (t <= 0.08 || t >= 0.92) continue;
+      final proj = Offset(su.dx + t * seg.dx, su.dy + t * seg.dy);
+      final d = (local - proj).distance;
+      if (d < bestDist) {
+        bestDist = d;
+        best = (u: e.u, v: e.v, projScreen: proj);
+      }
+    }
+    return best;
+  }
+
+  void _onScaleStart(ScaleStartDetails details, Size canvasSize) {
     _scaleStartPpm = _pixelsPerMeter;
     _lastFocalPoint = details.localFocalPoint;
+    _draggingTrackNodeId = null;
+    _draggingTrackNodeNotified = false;
     if (widget.initialPoseMode) {
       setState(() {
         if (details.pointerCount == 1) {
@@ -136,12 +199,18 @@ class _MapCanvasState extends State<MapCanvas> {
           _dragInitCancelledByZoom = true;
         }
       });
+    } else if (widget.trackEditMode && details.pointerCount == 1) {
+      final hitNode = _hitTestTrackNode(details.localFocalPoint, canvasSize);
+      if (hitNode != null) {
+        _draggingTrackNodeId = hitNode;
+      }
     }
   }
 
-  void _onScaleUpdate(ScaleUpdateDetails details) {
+  void _onScaleUpdate(ScaleUpdateDetails details, Size canvasSize) {
     setState(() {
       if (details.pointerCount >= 2 || (details.scale - 1.0).abs() > 0.01) {
+        _draggingTrackNodeId = null;
         if (widget.initialPoseMode) {
           _dragInitStartScreen = null;
           _dragInitCurrentScreen = null;
@@ -166,6 +235,20 @@ class _MapCanvasState extends State<MapCanvas> {
         if (!_dragInitCancelledByZoom && _dragInitStartScreen != null) {
           _dragInitCurrentScreen = details.localFocalPoint;
         }
+      } else if (widget.trackEditMode &&
+          _draggingTrackNodeId != null &&
+          details.pointerCount == 1) {
+        final nodeId = _draggingTrackNodeId!;
+        if (!_draggingTrackNodeNotified) {
+          _draggingTrackNodeNotified = true;
+          widget.onTrackNodeDragStart?.call(nodeId);
+        }
+        final w = _viewport.screenToWorld(
+          details.localFocalPoint.dx,
+          details.localFocalPoint.dy,
+          canvasSize,
+        );
+        widget.onTrackNodeMoved?.call(nodeId, w.dx, w.dy);
       } else if (details.pointerCount == 1 && _lastFocalPoint != null) {
         final delta = details.localFocalPoint - _lastFocalPoint!;
         if (delta.distance > 1.5) {
@@ -183,6 +266,8 @@ class _MapCanvasState extends State<MapCanvas> {
   }
 
   void _onScaleEnd(ScaleEndDetails details, Size canvasSize) {
+    _draggingTrackNodeId = null;
+    _draggingTrackNodeNotified = false;
     if (!widget.initialPoseMode) return;
     final start = _dragInitStartScreen;
     final current = _dragInitCurrentScreen;
@@ -214,25 +299,26 @@ class _MapCanvasState extends State<MapCanvas> {
   void _handleTapUp(TapUpDetails details, Size canvasSize) {
     if (widget.initialPoseMode) return;
     if (widget.trackEditMode) {
-      final track = widget.trackOverride ?? widget.mapData?.track;
       final vp = _viewport;
       final local = details.localPosition;
-      if (track != null && track.nodes.isNotEmpty) {
-        String? nearestId;
-        double bestDist = 26.0;
-        for (final nd in track.nodes) {
-          final sp = vp.worldToScreen(nd.x, nd.y, canvasSize);
-          final d = (sp - local).distance;
-          if (d < bestDist) {
-            bestDist = d;
-            nearestId = nd.id;
-          }
-        }
-        if (nearestId != null) {
-          widget.onTrackNodeTap?.call(nearestId);
-          return;
-        }
+      // 1) 优先命中节点（选中 / 增删两点连边）
+      final nearestId = _hitTestTrackNode(local, canvasSize, maxPx: 24.0);
+      if (nearestId != null) {
+        widget.onTrackNodeTap?.call(nearestId);
+        return;
       }
+      // 2) 其次命中线段中间 -> 在该边中间插入新节点 (u-v -> u-new-v)
+      final hitEdge = _hitTestTrackEdge(local, canvasSize, maxPx: 18.0);
+      if (hitEdge != null) {
+        final wProj = vp.screenToWorld(
+          hitEdge.projScreen.dx,
+          hitEdge.projScreen.dy,
+          canvasSize,
+        );
+        widget.onTrackEdgeTap?.call(hitEdge.u, hitEdge.v, wProj.dx, wProj.dy);
+        return;
+      }
+      // 3) 空白处 -> 新增节点并自动连接到最近的已有节点
       final w = vp.screenToWorld(local.dx, local.dy, canvasSize);
       widget.onTrackTapWorld?.call(w.dx, w.dy);
       return;
@@ -297,8 +383,8 @@ class _MapCanvasState extends State<MapCanvas> {
           children: [
             GestureDetector(
               behavior: HitTestBehavior.opaque,
-              onScaleStart: _onScaleStart,
-              onScaleUpdate: _onScaleUpdate,
+              onScaleStart: (d) => _onScaleStart(d, canvasSize),
+              onScaleUpdate: (d) => _onScaleUpdate(d, canvasSize),
               onScaleEnd: (d) => _onScaleEnd(d, canvasSize),
               onTapUp: (d) => _handleTapUp(d, canvasSize),
               onLongPressStart: (d) => _handleLongPressStart(d, canvasSize),
@@ -674,19 +760,27 @@ class _WorldFollowPainter extends CustomPainter {
       if (tr.edges.isNotEmpty) {
         final corridorPaint = Paint()
           ..color = activeRail
-              ? const Color(0x1E00E5FF)
-              : const Color(0x0E90A4AE)
+              ? const Color(0x3000E5FF)
+              : const Color(0x1690A4AE)
           ..strokeWidth = corridorPx
+          ..strokeCap = StrokeCap.round
+          ..style = PaintingStyle.stroke;
+
+        final railOutlinePaint = Paint()
+          ..color = activeRail
+              ? const Color(0xCC062833)
+              : const Color(0x44263238)
+          ..strokeWidth = trackEditMode ? 5.2 : 4.4
           ..strokeCap = StrokeCap.round
           ..style = PaintingStyle.stroke;
 
         final railPaint = Paint()
           ..color = activeRail
               ? (trackEditMode
-                  ? const Color(0xEE26E8FF)
-                  : const Color(0xBB26C6DA))
-              : const Color(0x5590A4AE)
-          ..strokeWidth = trackEditMode ? 3.2 : 2.2
+                  ? const Color(0xFF40F2FF)
+                  : const Color(0xEE00E5FF))
+              : const Color(0x8890A4AE)
+          ..strokeWidth = trackEditMode ? 3.2 : 2.6
           ..strokeCap = StrokeCap.round
           ..style = PaintingStyle.stroke;
 
@@ -704,6 +798,7 @@ class _WorldFollowPainter extends CustomPainter {
           if (nu == null || nv == null) continue;
           final su = viewport.worldToScreen(nu.x, nu.y, size);
           final sv = viewport.worldToScreen(nv.x, nv.y, size);
+          canvas.drawLine(su, sv, railOutlinePaint);
           canvas.drawLine(su, sv, railPaint);
         }
       }
@@ -712,7 +807,7 @@ class _WorldFollowPainter extends CustomPainter {
       for (final nd in tr.nodes) {
         final sc = viewport.worldToScreen(nd.x, nd.y, size);
         final isSel = trackEditMode && nd.id == selectedTrackNodeId;
-        final double r = trackEditMode ? (isSel ? 7.5 : 5.2) : 2.8;
+        final double r = trackEditMode ? (isSel ? 8.0 : 5.5) : 3.6;
         canvas.drawCircle(
           sc,
           r,
@@ -720,19 +815,17 @@ class _WorldFollowPainter extends CustomPainter {
             ..color = isSel
                 ? const Color(0xFFFFCA28)
                 : (activeRail
-                    ? const Color(0xDD80DEEA)
-                    : const Color(0x6690A4AE)),
+                    ? const Color(0xEE00E5FF)
+                    : const Color(0x8890A4AE)),
         );
-        if (trackEditMode) {
-          canvas.drawCircle(
-            sc,
-            r,
-            Paint()
-              ..color = isSel ? Colors.white : const Color(0xCC0D232A)
-              ..strokeWidth = isSel ? 2.0 : 1.2
-              ..style = PaintingStyle.stroke,
-          );
-        }
+        canvas.drawCircle(
+          sc,
+          r,
+          Paint()
+            ..color = isSel ? Colors.white : const Color(0xDD062833)
+            ..strokeWidth = isSel ? 2.0 : 1.2
+            ..style = PaintingStyle.stroke,
+        );
       }
     }
 

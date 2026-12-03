@@ -7,12 +7,16 @@ class NavigationPanel extends StatefulWidget {
   final RobotController controller;
   final VoidCallback? onRequestInitialPose;
   final VoidCallback? onRequestMarkPoint;
+  final VoidCallback? onRequestTrackDialog;
+  final VoidCallback? onRequestTrackEdit;
 
   const NavigationPanel({
     super.key,
     required this.controller,
     this.onRequestInitialPose,
     this.onRequestMarkPoint,
+    this.onRequestTrackDialog,
+    this.onRequestTrackEdit,
   });
 
   @override
@@ -612,6 +616,160 @@ class _NavigationPanelState extends State<NavigationPanel> {
                   ],
                 ),
                 const SizedBox(height: 8),
+                if (controller.canEditTrack)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
+                    margin: const EdgeInsets.only(bottom: 8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF152530),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: controller.trackRecording
+                            ? Colors.pinkAccent
+                            : Colors.cyanAccent.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              controller.trackRecording
+                                  ? Icons.fiber_manual_record
+                                  : Icons.alt_route,
+                              size: 15,
+                              color: controller.trackRecording
+                                  ? Colors.pinkAccent
+                                  : Colors.cyanAccent,
+                            ),
+                            const SizedBox(width: 5),
+                            Expanded(
+                              child: Text(
+                                controller.trackRecording
+                                    ? '录轨中 (${controller.trackRecordPoints.length}点)'
+                                    : '先验轨道 (${controller.currentTrack.nodes.length}点)',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.cyanAccent,
+                                ),
+                              ),
+                            ),
+                            if (widget.onRequestTrackDialog != null)
+                              InkWell(
+                                onTap: widget.onRequestTrackDialog,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 2,
+                                  ),
+                                  child: Text(
+                                    controller.trackMode ? '轨道:开 ⚙' : '自由 ⚙',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: controller.trackMode
+                                          ? Colors.cyanAccent
+                                          : Colors.white60,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            FilledButton.tonalIcon(
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(horizontal: 8),
+                              ),
+                              onPressed: () {
+                                Navigator.of(context).pop();
+                                controller.autoGenerateTrack();
+                              },
+                              icon: const Icon(Icons.auto_fix_high, size: 14),
+                              label: const Text(
+                                '一键生成',
+                                style: TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                            if (widget.onRequestTrackEdit != null)
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                                ),
+                                onPressed: widget.onRequestTrackEdit,
+                                icon: const Icon(Icons.edit_road, size: 14),
+                                label: const Text(
+                                  '手改轨道',
+                                  style: TextStyle(fontSize: 11.5),
+                                ),
+                              ),
+                            if (!controller.trackRecording)
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                                  foregroundColor: controller.canRecordTrack
+                                      ? Colors.pinkAccent.shade100
+                                      : Colors.white38,
+                                ),
+                                onPressed: () {
+                                  if (!controller.canRecordTrack) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          '请先完成 3D 重定位（进入「已就绪」）后再开始实时录轨',
+                                        ),
+                                      ),
+                                    );
+                                    return;
+                                  }
+                                  Navigator.of(context).pop();
+                                  controller.startTrackRecord();
+                                },
+                                icon: const Icon(
+                                  Icons.fiber_manual_record,
+                                  size: 14,
+                                ),
+                                label: const Text(
+                                  '实时录轨',
+                                  style: TextStyle(fontSize: 11.5),
+                                ),
+                              )
+                            else
+                              FilledButton.icon(
+                                style: FilledButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                                  backgroundColor: Colors.pinkAccent,
+                                ),
+                                onPressed: () {
+                                  Navigator.of(context).pop();
+                                  controller.stopTrackRecord(
+                                    save: true,
+                                    replace: false,
+                                  );
+                                },
+                                icon: const Icon(Icons.stop, size: 14),
+                                label: const Text(
+                                  '保存录轨',
+                                  style: TextStyle(fontSize: 11.5),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
                 SegmentedButton<int>(
                   showSelectedIcon: false,
                   segments: [

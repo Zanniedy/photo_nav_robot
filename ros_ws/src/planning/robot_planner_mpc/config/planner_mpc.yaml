@@ -53,11 +53,11 @@ planner_mpc_node:
     segment_length_m: 0.65
     max_segments: 12
 
-    # MINCO s=2 三次时空轨迹优化（低速绝对安全 + 允许适度外摆绕路换取更大通过角）
-    v_max: 0.20
-    a_max: 0.35
-    a_dec: 0.65
-    w_max: 0.30
+    # MINCO s=2 三次时空轨迹优化（提速至 0.28m/s，同时保持温和转向防超调）
+    v_max: 0.28
+    a_max: 0.45
+    a_dec: 0.75
+    w_max: 0.34
     alpha_max: 0.45
     minco_safe_dist: 0.52
     minco_safe_margin: 0.22
@@ -71,23 +71,24 @@ planner_mpc_node:
     minco_w_omega: 2200.0
     minco_max_iters: 80
 
-    # 误差态 LTV-MPC（黄金阻尼区：既保证横向误差 >8cm 时输出 >0.12rad/s 及时拉回，又不引发左右画龙）
+    # 误差态 LTV-MPC（叠加 0.25s 纯延迟状态前向预测 + 强转向阻尼，杜绝通信/执行延迟下的左右摇摆）
+    control_delay_s: 0.25
     mpc_horizon: 20
     mpc_dt: 0.08
     mpc_q_x: 5.0
-    mpc_q_y: 8.0
-    mpc_q_yaw: 5.0
+    mpc_q_y: 4.5
+    mpc_q_yaw: 3.0
     mpc_r_v: 1.8
-    mpc_r_w: 5.0
+    mpc_r_w: 14.0
     mpc_rd_v: 5.5
-    mpc_rd_w: 18.0
+    mpc_rd_w: 42.0
     mpc_tau_v: 0.15
     mpc_tau_w: 0.00
 
-    # 原地对齐航向滞回门槛：路径偏离车头 >45° 先原地对准到 <15° 再起步前行，杜绝不齐yaw与斜着蹭墙
-    turnaround_enter_rad: 0.78
-    turnaround_exit_rad: 0.26
-    turnaround_wz: 0.38
+    # 原地对齐航向滞回门槛（放宽至 60° 避免行进中偶发波动误打断 MPC；配合预测航向提前收手防冲过头）
+    turnaround_enter_rad: 1.05
+    turnaround_exit_rad: 0.22
+    turnaround_wz: 0.34
 
     # 脱困后退机制（带静态墙+局部ESDF双护尾检测，安全后退 0.50m 脱离死角再重规划）
     backup_distance: 0.50

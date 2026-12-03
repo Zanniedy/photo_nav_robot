@@ -105,7 +105,8 @@ class _HomeScreenState extends State<HomeScreen> {
       _draftNodes = List<TrackNodeData>.from(tr.nodes);
       _draftEdges = List<TrackEdgeData>.from(tr.edges);
       _draftCorridor = tr.corridorHalfWidth;
-      _selectedTrackNodeId = _draftNodes.isNotEmpty ? _draftNodes.last.id : null;
+      // 不默认选中队尾，避免轻点别处时从尾巴拉一条长线过来
+      _selectedTrackNodeId = null;
       _draftUndo.clear();
       widget.controller.stopJoystick();
     });
@@ -146,12 +147,57 @@ class _HomeScreenState extends State<HomeScreen> {
     _pushDraftUndo();
     final id = _nextDraftNodeId();
     final newNode = TrackNodeData(id: id, x: wx, y: wy);
+
+    // 空白处加点：永远自动接入距离最近的已有节点（不再从队列尾巴乱拉长线）
+    String? nearestId;
+    double bestD2 = double.infinity;
+    for (final n in _draftNodes) {
+      final dx = n.x - wx;
+      final dy = n.y - wy;
+      final d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        nearestId = n.id;
+      }
+    }
+
     setState(() {
       _draftNodes.add(newNode);
-      if (_selectedTrackNodeId != null) {
-        _draftEdges.add(TrackEdgeData(u: _selectedTrackNodeId!, v: id));
+      if (nearestId != null) {
+        _draftEdges.add(TrackEdgeData(u: nearestId, v: id));
       }
       _selectedTrackNodeId = id;
+    });
+  }
+
+  void _onTrackEdgeTap(String uId, String vId, double wx, double wy) {
+    if (!_trackEditMode) return;
+    _pushDraftUndo();
+    final id = _nextDraftNodeId();
+    final newNode = TrackNodeData(id: id, x: wx, y: wy);
+    setState(() {
+      _draftEdges.removeWhere(
+        (e) => (e.u == uId && e.v == vId) || (e.u == vId && e.v == uId),
+      );
+      _draftNodes.add(newNode);
+      _draftEdges.add(TrackEdgeData(u: uId, v: id));
+      _draftEdges.add(TrackEdgeData(u: id, v: vId));
+      _selectedTrackNodeId = id;
+    });
+  }
+
+  void _onTrackNodeDragStart(String nodeId) {
+    if (!_trackEditMode) return;
+    _pushDraftUndo();
+    setState(() => _selectedTrackNodeId = nodeId);
+  }
+
+  void _onTrackNodeMoved(String nodeId, double wx, double wy) {
+    if (!_trackEditMode) return;
+    final idx = _draftNodes.indexWhere((n) => n.id == nodeId);
+    if (idx < 0) return;
+    setState(() {
+      _draftNodes[idx] = TrackNodeData(id: nodeId, x: wx, y: wy);
     });
   }
 
@@ -162,7 +208,7 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     if (_selectedTrackNodeId == nodeId) {
-      // 再次点击当前选中节点 -> 取消选中，方便另起一条分支轨
+      // 再次点击当前选中节点 -> 取消选中
       setState(() => _selectedTrackNodeId = null);
       return;
     }
@@ -185,10 +231,29 @@ class _HomeScreenState extends State<HomeScreen> {
     final sel = _selectedTrackNodeId;
     if (sel == null) return;
     _pushDraftUndo();
+    // 若被删节点恰好是度为 2 的中间节点 (a — sel — b)，自动桥接 a — b 不剪断轨道
+    final neighbors = <String>[];
+    for (final e in _draftEdges) {
+      if (e.u == sel) {
+        neighbors.add(e.v);
+      } else if (e.v == sel) {
+        neighbors.add(e.u);
+      }
+    }
     setState(() {
       _draftNodes.removeWhere((n) => n.id == sel);
       _draftEdges.removeWhere((e) => e.u == sel || e.v == sel);
-      _selectedTrackNodeId = _draftNodes.isNotEmpty ? _draftNodes.last.id : null;
+      if (neighbors.length == 2 && neighbors[0] != neighbors[1]) {
+        final a = neighbors[0];
+        final b = neighbors[1];
+        final exists = _draftEdges.any(
+          (e) => (e.u == a && e.v == b) || (e.u == b && e.v == a),
+        );
+        if (!exists) {
+          _draftEdges.add(TrackEdgeData(u: a, v: b));
+        }
+      }
+      _selectedTrackNodeId = null;
     });
   }
 
@@ -318,18 +383,39 @@ class _HomeScreenState extends State<HomeScreen> {
                           icon: const Icon(Icons.edit_road, size: 16),
                           label: const Text('地图手动编辑轨道'),
                         ),
-                        if (ctrl.canRecordTrack && !rec)
+                        if (!rec)
                           FilledButton.tonalIcon(
                             style: FilledButton.styleFrom(
-                              backgroundColor: const Color(0xFF4A1530),
-                              foregroundColor: Colors.pinkAccent.shade100,
+                              backgroundColor: ctrl.canRecordTrack
+                                  ? const Color(0xFF4A1530)
+                                  : Colors.white10,
+                              foregroundColor: ctrl.canRecordTrack
+                                  ? Colors.pinkAccent.shade100
+                                  : Colors.white54,
                             ),
                             onPressed: () async {
+                              if (!ctrl.canRecordTrack) {
+                                Navigator.pop(ctx);
+                                ScaffoldMessenger.of(context)
+                                  ..hideCurrentSnackBar()
+                                  ..showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        '请先等待 3D 重定位完成（进入「已就绪」）后再开始实时录轨',
+                                      ),
+                                    ),
+                                  );
+                                return;
+                              }
                               Navigator.pop(ctx);
                               await ctrl.startTrackRecord();
                             },
                             icon: const Icon(Icons.fiber_manual_record, size: 16),
-                            label: const Text('遥控/推车实时录轨'),
+                            label: Text(
+                              ctrl.canRecordTrack
+                                  ? '遥控/推车实时录轨'
+                                  : '实时录轨（需先重定位）',
+                            ),
                           ),
                         if (rec)
                           FilledButton.icon(
@@ -1021,6 +1107,14 @@ class _HomeScreenState extends State<HomeScreen> {
                     Navigator.of(context).pop();
                     if (!_markPointMode) _toggleMarkPointMode();
                   },
+                  onRequestTrackDialog: () {
+                    Navigator.of(context).pop();
+                    _showTrackDialog();
+                  },
+                  onRequestTrackEdit: () {
+                    Navigator.of(context).pop();
+                    _enterTrackEditMode();
+                  },
                 ),
         ),
       ),
@@ -1095,51 +1189,6 @@ class _HomeScreenState extends State<HomeScreen> {
                   color: ctrl.manualTeleopOverlay
                       ? Colors.cyanAccent
                       : Colors.white54,
-                ),
-              ),
-            if (ctrl.canEditTrack)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 7),
-                child: OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    minimumSize: const Size(0, 30),
-                    backgroundColor: ctrl.trackRecording
-                        ? Colors.pinkAccent.withValues(alpha: 0.25)
-                        : (ctrl.trackMode
-                            ? Colors.cyan.withValues(alpha: 0.16)
-                            : Colors.transparent),
-                    side: BorderSide(
-                      color: ctrl.trackRecording
-                          ? Colors.pinkAccent
-                          : (ctrl.trackMode
-                              ? Colors.cyanAccent.withValues(alpha: 0.8)
-                              : Colors.white24),
-                    ),
-                  ),
-                  onPressed: _showTrackDialog,
-                  icon: Icon(
-                    ctrl.trackRecording
-                        ? Icons.fiber_manual_record
-                        : Icons.alt_route,
-                    size: 14,
-                    color: ctrl.trackRecording
-                        ? Colors.pinkAccent
-                        : (ctrl.trackMode ? Colors.cyanAccent : Colors.white54),
-                  ),
-                  label: Text(
-                    ctrl.trackRecording
-                        ? '录轨(${ctrl.trackRecordPoints.length})'
-                        : (ctrl.trackMode ? '轨道:开' : '自由'),
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: ctrl.trackRecording
-                          ? Colors.pinkAccent.shade100
-                          : (ctrl.trackMode ? Colors.cyanAccent : Colors.white70),
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
                 ),
               ),
             if (ctrl.connected)
@@ -1288,6 +1337,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 onMapTapToMark: _showNameAndSavePointAt,
                 onTrackTapWorld: _onTrackTapWorld,
                 onTrackNodeTap: _onTrackNodeTap,
+                onTrackEdgeTap: _onTrackEdgeTap,
+                onTrackNodeDragStart: _onTrackNodeDragStart,
+                onTrackNodeMoved: _onTrackNodeMoved,
                 onInitialPosePicked: _handleInitialPosePicked,
                 onCancelInitialPoseMode: () =>
                     setState(() => _initialPoseMode = false),
@@ -1295,6 +1347,153 @@ class _HomeScreenState extends State<HomeScreen> {
                     setState(() => _markPointMode = false),
               ),
             ),
+            // 地图常驻先验轨道骨架快捷悬浮条（避免 AppBar 宽度截断，直达一键生成/手改/实时录轨/开关）
+            if (ctrl.canEditTrack &&
+                !_trackEditMode &&
+                !ctrl.trackRecording &&
+                !_initialPoseMode &&
+                !_markPointMode)
+              Positioned(
+                top: 44,
+                left: 10,
+                right: 62,
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xD8111A26),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: ctrl.currentTrack.isEmpty
+                              ? Colors.amberAccent.withValues(alpha: 0.7)
+                              : (ctrl.trackMode
+                                  ? Colors.cyanAccent.withValues(alpha: 0.75)
+                                  : Colors.white24),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: _showTrackDialog,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 4,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.alt_route,
+                                    size: 15,
+                                    color: ctrl.currentTrack.isEmpty
+                                        ? Colors.amberAccent
+                                        : (ctrl.trackMode
+                                            ? Colors.cyanAccent
+                                            : Colors.white54),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    ctrl.currentTrack.isEmpty
+                                        ? '先验轨道(未生成) ⚙'
+                                        : (ctrl.trackMode
+                                            ? '轨道:开 (${ctrl.currentTrack.nodes.length}点) ⚙'
+                                            : '自由 (${ctrl.currentTrack.nodes.length}点) ⚙'),
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: ctrl.currentTrack.isEmpty
+                                          ? Colors.amberAccent
+                                          : (ctrl.trackMode
+                                              ? Colors.cyanAccent
+                                              : Colors.white70),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          FilledButton.tonalIcon(
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                              minimumSize: const Size(0, 28),
+                            ),
+                            onPressed: ctrl.autoGenerateTrack,
+                            icon: const Icon(Icons.auto_fix_high, size: 13),
+                            label: const Text(
+                              '一键生成',
+                              style: TextStyle(fontSize: 11),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                              minimumSize: const Size(0, 28),
+                            ),
+                            onPressed: _enterTrackEditMode,
+                            icon: const Icon(Icons.edit_road, size: 13),
+                            label: const Text(
+                              '手改',
+                              style: TextStyle(fontSize: 11),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                              minimumSize: const Size(0, 28),
+                              side: BorderSide(
+                                color: ctrl.canRecordTrack
+                                    ? Colors.pinkAccent.withValues(alpha: 0.7)
+                                    : Colors.white24,
+                              ),
+                              foregroundColor: ctrl.canRecordTrack
+                                  ? Colors.pinkAccent.shade100
+                                  : Colors.white54,
+                            ),
+                            onPressed: () {
+                              if (!ctrl.canRecordTrack) {
+                                ScaffoldMessenger.of(context)
+                                  ..hideCurrentSnackBar()
+                                  ..showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        '请先完成 3D 重定位（进入「已就绪」）后再开始实时录轨',
+                                      ),
+                                    ),
+                                  );
+                                return;
+                              }
+                              ctrl.startTrackRecord();
+                            },
+                            icon: const Icon(
+                              Icons.fiber_manual_record,
+                              size: 13,
+                            ),
+                            label: const Text(
+                              '实时录轨',
+                              style: TextStyle(fontSize: 11),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             // 轨道手动编辑悬浮工具条
             if (_trackEditMode)
               Positioned(
@@ -1319,7 +1518,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text(
-                          '轨道编辑 (${_draftNodes.length}点/${_draftEdges.length}段)：点空白加点连线，点节点切换/断连',
+                          '轨道编辑 (${_draftNodes.length}点/${_draftEdges.length}段)：点边插点 · 点空白连最近 · 拖节点微调 · 点两点连/断边',
                           style: const TextStyle(
                             fontSize: 11.5,
                             color: Colors.cyanAccent,

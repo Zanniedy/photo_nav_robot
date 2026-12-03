@@ -464,7 +464,7 @@ BackendOutput Backend::push(double time, const Pose& T_odom_body, const std::vec
 bool Backend::is_keyframe(double time, const Pose& T_odom_body, int session) const {
   if (kfs_.empty() || kfs_.back()->session != session) return true;
   const Keyframe& last = *kfs_.back();
-  if ((state_ == State::kInitializing || state_ == State::kLost) &&
+  if ((state_ == State::kInitializing || state_ == State::kSuspect || state_ == State::kLost) &&
       static_cast<int>(recent_.size()) >= p_.kf_accum_frames &&
       time - last.time >= std::min(p_.kf_time, 1.0)) {
     return true;
@@ -686,7 +686,13 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
     }
   } else {
     if (use_prediction) {
-      const Pose base = T_map_odom_ * kf.T_odom;
+      Pose base = T_map_odom_ * kf.T_odom;
+      // 失锁后前端里程计已重置回原点，T_map_odom_*kf.T_odom 已失效；改用最后一次可信地图位姿+当前重力调平作为局部种子
+      if (state_ == State::kLost && ever_trusted_) {
+        base = Pose::Identity();
+        base.translation() = last_T_map_body_.translation();
+        base.linear() = rot_z(yaw_of(last_T_map_body_.linear())) * leveling(kf.up_body);
+      }
       const int steps = std::max(1, static_cast<int>(std::lround(360.0 / p_.reloc_yaw_step_deg)));
       for (int k = 0; k < steps; ++k) {
         const double off = (k % 2 ? 1 : -1) * ((k + 1) / 2) * 2 * M_PI / steps;
@@ -798,7 +804,12 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
     return false;
   }
 
-  if (!local_manual_seed && second.converged &&
+  const bool suspect_local_consistent =
+      (state_ == State::kSuspect && ever_trusted_ &&
+       (best.T.translation() - last_T_map_body_.translation()).head<2>().norm() <= 2.0 &&
+       best.map_overlap_ratio >= 0.80 &&
+       (!second.converged || (second.T.translation() - last_T_map_body_.translation()).head<2>().norm() > 2.5));
+  if (!local_manual_seed && !suspect_local_consistent && second.converged &&
       score_of(second) > score_of(best) - p_.reloc_ambiguity_margin) {
     auto_reloc_streak_ = 0;
     log(fmt("[重定位] 关键帧 %d 检测到走廊/相似结构歧义，拒绝盲目通过：最优综合得分=%.2f vs 次优=%.2f "

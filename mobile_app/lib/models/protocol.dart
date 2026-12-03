@@ -258,6 +258,7 @@ class TrackSkeletonData {
     this.edges = const [],
   });
 
+  bool get isEmpty => nodes.isEmpty;
   bool get hasEdges => edges.isNotEmpty;
 
   factory TrackSkeletonData.fromJson(Map<String, dynamic>? json) {

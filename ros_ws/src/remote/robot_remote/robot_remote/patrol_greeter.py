@@ -91,9 +91,10 @@ class VoicePlayer:
 
         env = dict(os.environ)
         env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+        has_pulse = os.path.exists(os.path.join(env['XDG_RUNTIME_DIR'], 'pulse', 'native'))
 
         cmd: list[str] | None = None
-        if shutil.which('paplay'):
+        if has_pulse and shutil.which('paplay'):
             if shutil.which('pactl') and self.cfg.voice_volume >= 0:
                 try:
                     subprocess.run(
@@ -105,7 +106,7 @@ class VoicePlayer:
                         ],
                         env=env,
                         capture_output=True,
-                        timeout=2.5,
+                        timeout=1.5,
                     )
                 except (OSError, subprocess.TimeoutExpired):
                     pass
@@ -210,7 +211,7 @@ class PatrolGreeter:
         self._log = log
         self.voice = voice or VoicePlayer(self.cfg, log=log)
 
-        self.state = 'idle'  # idle | approaching | greeting | waiting_external
+        self.state = 'idle'  # idle | approaching | facing | greeting | waiting_external
         self.session_id: str | None = None
         self.target_id: int | None = None
         self.target_distance: float | None = None
@@ -219,7 +220,10 @@ class PatrolGreeter:
         self._last_seen_t = 0.0
         self._last_goal_t = 0.0
         self._last_goal_person: tuple[float, float] | None = None
+        self._approach_seq = 0
         self._approach_done: tuple[bool, str] | None = None
+        self._face_target_xy: tuple[float, float] | None = None
+        self._face_enter_msg: str = ''
         self._paused_patrol = False
         self._cool_until = 0.0
         self._greeted: dict[int, float] = {}
@@ -296,6 +300,8 @@ class PatrolGreeter:
             self._tick_idle(now)
         elif self.state == 'approaching':
             self._tick_approaching(now)
+        elif self.state == 'facing':
+            self._tick_facing(now)
         elif self.state in ('greeting', 'waiting_external'):
             self._tick_greeting(now)
 
@@ -358,7 +364,9 @@ class PatrolGreeter:
         self._approach_done = None
 
         if dist <= self.cfg.greet_distance:
-            self._enter_greeting(now, dist, f'巡逻近距离发现人脸 #{tid} ({dist:.1f}m)，直接打招呼')
+            self._enter_facing_or_greeting(
+                now, dist, person_xy, f'巡逻近距离发现人脸 #{tid} ({dist:.1f}m)，直接打招呼'
+            )
             return
 
         self._send_approach_goal(now, person_xy, robot_xy)
@@ -377,12 +385,79 @@ class PatrolGreeter:
         gx, gy, gyaw = compute_approach_goal(person_xy, robot_xy, self.cfg.approach_distance)
         self._last_goal_t = now
         self._last_goal_person = person_xy
+        self._approach_seq += 1
+        seq = self._approach_seq
         self._approach_done = None
-        self.adapter.send_goal(gx, gy, gyaw, self._on_approach_goal_done)
+        self.adapter.send_goal(gx, gy, gyaw, lambda ok, reason, s=seq: self._on_approach_goal_done(s, ok, reason))
 
-    def _on_approach_goal_done(self, ok: bool, reason: str) -> None:
-        if self.state == 'approaching':
+    def _on_approach_goal_done(self, seq: int, ok: bool, reason: str) -> None:
+        if self.state == 'approaching' and seq == self._approach_seq:
             self._approach_done = (ok, reason)
+
+    @staticmethod
+    def _wrap_angle(a: float) -> float:
+        return math.atan2(math.sin(a), math.cos(a))
+
+    def _enter_facing_or_greeting(
+        self,
+        now: float,
+        dist: float,
+        person_xy: tuple[float, float] | None,
+        msg: str,
+    ) -> None:
+        """抵达人面前后先检查车头朝向：若偏离人方位 > 15° 先原地温和对准再亮屏打招呼。"""
+        pose = self.adapter.get_pose()
+        if pose is not None and person_xy is not None:
+            rx, ry, ryaw = float(pose[0]), float(pose[1]), float(pose[2])
+            target_yaw = math.atan2(person_xy[1] - ry, person_xy[0] - rx)
+            yaw_err = self._wrap_angle(target_yaw - ryaw)
+            if abs(yaw_err) > 0.26:  # > ~15 deg
+                self.adapter.cancel_goal()
+                self.state = 'facing'
+                self._state_t0 = now
+                self.target_distance = dist
+                self._face_target_xy = person_xy
+                self._face_enter_msg = msg
+                wz = max(-0.30, min(0.30, 0.90 * yaw_err))
+                if abs(wz) < 0.16:
+                    wz = math.copysign(0.16, yaw_err)
+                self.adapter.publish_gated_cmd_vel(0.0, wz)
+                self._log(
+                    f'[遇人打招呼] 已抵达目标 #{self.target_id} 面前 ({dist:.1f}m)，'
+                    f'朝向偏差 {math.degrees(yaw_err):+.1f}°，原地对准后再打招呼'
+                )
+                return
+        self._enter_greeting(now, dist, msg)
+
+    def _tick_facing(self, now: float) -> None:
+        obs = self._fresh_tracks(now)
+        if obs is not None:
+            robot_xy, tracks = obs
+            cur = next((t for t in tracks if int(t.get('id', -1)) == self.target_id), None)
+            if cur is not None:
+                px, py = float(cur['x']), float(cur['y'])
+                self._face_target_xy = (px, py)
+                self.target_distance = math.hypot(px - robot_xy[0], py - robot_xy[1])
+                self._last_seen_t = now
+
+        pose = self.adapter.get_pose()
+        target_xy = self._face_target_xy
+        d = self.target_distance if self.target_distance is not None else self.cfg.approach_distance
+        if pose is None or target_xy is None or (now - self._state_t0) >= 3.5:
+            self._enter_greeting(now, d, self._face_enter_msg or f'已面向目标 #{self.target_id}，开始打招呼')
+            return
+
+        rx, ry, ryaw = float(pose[0]), float(pose[1]), float(pose[2])
+        target_yaw = math.atan2(target_xy[1] - ry, target_xy[0] - rx)
+        yaw_err = self._wrap_angle(target_yaw - ryaw)
+        if abs(yaw_err) <= 0.16:  # <= ~9 deg
+            self._enter_greeting(now, d, self._face_enter_msg or f'已面向目标 #{self.target_id}，开始打招呼')
+            return
+
+        wz = max(-0.30, min(0.30, 0.90 * yaw_err))
+        if abs(wz) < 0.16:
+            wz = math.copysign(0.16, yaw_err)
+        self.adapter.publish_gated_cmd_vel(0.0, wz)
 
     def _tick_approaching(self, now: float) -> None:
         obs = self._fresh_tracks(now)
@@ -395,7 +470,9 @@ class PatrolGreeter:
                 self.target_distance = dist
                 self._last_seen_t = now
                 if dist <= self.cfg.greet_distance:
-                    self._enter_greeting(now, dist, f'已靠近目标 #{self.target_id} ({dist:.1f}m)，开始打招呼')
+                    self._enter_facing_or_greeting(
+                        now, dist, (px, py), f'已靠近目标 #{self.target_id} ({dist:.1f}m)，开始打招呼'
+                    )
                     return
                 if (
                     self._last_goal_person is not None
@@ -410,7 +487,9 @@ class PatrolGreeter:
             self._approach_done = None
             if ok:
                 d = self.target_distance if self.target_distance is not None else self.cfg.approach_distance
-                self._enter_greeting(now, d, f'已抵达目标 #{self.target_id} 面前，开始打招呼')
+                self._enter_facing_or_greeting(
+                    now, d, self._last_goal_person, f'已抵达目标 #{self.target_id} 面前，开始打招呼'
+                )
             else:
                 self._finish(now, f'靠近失败({reason})', resume_patrol=True)
             return
@@ -479,17 +558,23 @@ class PatrolGreeter:
         was_greeting = self.state in ('greeting', 'waiting_external')
         was_waiting_ext = self.state == 'waiting_external'
         was_approaching = self.state == 'approaching'
+        was_facing = self.state == 'facing'
         old_sid = self.session_id
         self.state = 'idle'
         self.session_id = None
         self.target_id = None
         self.target_distance = None
         self._deadline_t = 0.0
+        self._approach_seq += 1
         self._approach_done = None
+        self._face_target_xy = None
+        self._face_enter_msg = ''
         self._cool_until = now + self.cfg.cooldown_s
 
         if was_approaching:
             self.adapter.cancel_goal()
+        if was_facing:
+            self.adapter.publish_gated_cmd_vel(0.0, 0.0)
         if was_greeting:
             self.voice.stop()
             self.adapter.publish_led_eyes()
