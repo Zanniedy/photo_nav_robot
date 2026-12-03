@@ -11,6 +11,7 @@ teleop_timeout_s: 0.30
 
 # 下行推送频率（低开销配置）
 status_hz: 4.0
+diagnostics_hz: 0.5
 map_interval_s: 3.0
 
 # 3D 点云转 2D 栅格切片参数（结合关键帧局部高度抗坡度/漂移）

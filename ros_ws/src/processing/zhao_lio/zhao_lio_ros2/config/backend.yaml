@@ -9,8 +9,8 @@
     backend.map_frame: map
     # backend.initial_pose: [0.0, 0.0, 0.0, 0.0]  # [x, y, z, yaw_deg]：odom 原点在 map 中的位置；不设 = 全局重定位
 
-    # 关键帧
-    backend.kf_dist: 1.0
+    # 关键帧（缩短至 0.5m 提高扫描-地图在线校验频率，尽早捕获前端漂移）
+    backend.kf_dist: 0.5
     backend.kf_angle_deg: 10.0
     backend.kf_accum_frames: 10       # 合并最近几帧点云作为关键帧点云（40 Hz 的 Mid-360 可适当加大）
     backend.kf_voxel: 0.25
@@ -21,7 +21,7 @@
     backend.odom_sigma_r: 0.002
     backend.odom_sigma_r_per_m: 0.002
     backend.gravity_sigma: 0.003      # 建图模式下关键帧 roll/pitch 跟随前端重力估计
-    backend.max_speed: 15.0           # m/s，超过即认为前端发散，请求重置
+    backend.max_speed: 3.0            # m/s，低速轮式底盘超 3m/s 即判定前端发散起飞并重置
 
     # 观测验收
     backend.nis_prob: 0.99
@@ -37,20 +37,20 @@
     backend.loop_sc_thr: 0.3
     backend.loop_nis_prob: 0.9999
 
-    # 定位与状态机（localization：兼容局部场景变化的自动全局重定位 + 定位良好时局部更新 PCD/PGM）
+    # 定位与状态机（localization：严格防错配/防起飞 + 演示期关闭自动写盘保护先验地图）
     backend.window: 100
-    backend.degraded_to_suspect: 3
+    backend.degraded_to_suspect: 2
     backend.suspect_to_lost: 5
     backend.reloc_min_inlier_ratio: 0.34
     backend.reloc_min_map_overlap: 0.65
-    backend.manual_min_map_overlap: 0.52
+    backend.manual_min_map_overlap: 0.55
     backend.reloc_min_wall_inlier_ratio: 0.12
     backend.reloc_min_wall_inliers: 75
     backend.reloc_max_rmse: 0.075
     backend.reloc_sc_max_dist: 0.42
     backend.reloc_ambiguity_margin: 0.05
     backend.reloc_confirm_keyframes: 2
-    backend.local_map_update_enabled: true
+    backend.local_map_update_enabled: false
     backend.local_update_radius: 4.5
     backend.map_update_min_inlier_ratio: 0.36
     backend.map_update_max_rmse: 0.065

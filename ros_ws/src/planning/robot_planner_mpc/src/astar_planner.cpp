@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <queue>
 
@@ -15,27 +16,58 @@ struct QueueNode {
   bool operator>(const QueueNode& other) const { return f > other.f; }
 };
 
+constexpr int kNumDirs = 8;
+constexpr double kInvSqrt2 = 0.7071067811865475244;
+constexpr int kDx[kNumDirs] = {1, 1, 0, -1, -1, -1, 0, 1};
+constexpr int kDy[kNumDirs] = {0, 1, 1, 1, 0, -1, -1, -1};
+constexpr double kStep[kNumDirs] = {
+    1.0, 1.41421356237, 1.0, 1.41421356237,
+    1.0, 1.41421356237, 1.0, 1.41421356237};
+constexpr double kCos[kNumDirs] = {
+    1.0, kInvSqrt2, 0.0, -kInvSqrt2,
+    -1.0, -kInvSqrt2, 0.0, kInvSqrt2};
+constexpr double kSin[kNumDirs] = {
+    0.0, kInvSqrt2, 1.0, kInvSqrt2,
+    0.0, -kInvSqrt2, -1.0, -kInvSqrt2};
+
 }  // namespace
+
+RobotFootprint AStarPlanner::effectiveFootprint() const {
+  if (cfg_.use_custom_footprint) {
+    return cfg_.footprint;
+  }
+  return RobotFootprint::fromCircle(cfg_.robot_radius);
+}
+
+double AStarPlanner::effectiveSafeMargin() const {
+  if (cfg_.use_custom_footprint) {
+    return std::max(cfg_.hard_margin + 0.12, cfg_.safe_margin);
+  }
+  return std::max(0.15, cfg_.safe_distance - cfg_.robot_radius);
+}
 
 AStarResult AStarPlanner::plan(const GridEsdfMap& map,
                                const Eigen::Vector2d& start,
                                const Eigen::Vector2d& goal,
-                               bool allow_tight_margin) const {
+                               bool allow_tight_margin,
+                               double start_yaw) const {
   AStarResult res;
   if (!start.allFinite() || !goal.allFinite()) return res;
 
   if ((goal - start).norm() < 0.05) {
+    const double y = std::isfinite(start_yaw) ? start_yaw : 0.0;
     res.success = true;
     res.reaches_final_goal = true;
     res.raw_path = {start, goal};
+    res.raw_yaws = {y, y};
     res.waypoints = {start, goal};
     return res;
   }
 
   double used_margin = cfg_.hard_margin;
-  if (!searchWithMargin(map, start, goal, cfg_.hard_margin, res.raw_path)) {
+  if (!searchWithMargin(map, start, goal, cfg_.hard_margin, start_yaw, res.raw_path, res.raw_yaws)) {
     if (!allow_tight_margin) return res;
-    if (!searchWithMargin(map, start, goal, cfg_.tight_margin, res.raw_path)) {
+    if (!searchWithMargin(map, start, goal, cfg_.tight_margin, start_yaw, res.raw_path, res.raw_yaws)) {
       return res;
     }
     res.used_tight_margin = true;
@@ -43,8 +75,7 @@ AStarResult AStarPlanner::plan(const GridEsdfMap& map,
   }
 
   res.success = true;
-  res.waypoints = pruneAndResample(
-      map, res.raw_path, cfg_.robot_radius + used_margin, res.reaches_final_goal);
+  res.waypoints = pruneAndResample(map, res.raw_path, used_margin, res.reaches_final_goal);
   return res;
 }
 
@@ -52,17 +83,30 @@ bool AStarPlanner::searchWithMargin(const GridEsdfMap& map,
                                     const Eigen::Vector2d& start,
                                     const Eigen::Vector2d& goal,
                                     double margin,
-                                    std::vector<Eigen::Vector2d>& out_raw) const {
+                                    double start_yaw,
+                                    std::vector<Eigen::Vector2d>& out_raw,
+                                    std::vector<double>& out_yaws) const {
   out_raw.clear();
+  out_yaws.clear();
   const double res = std::max(0.05, cfg_.search_resolution);
-  const double clearance = cfg_.robot_radius + margin;
+  const RobotFootprint fp = effectiveFootprint();
+  const double safe_margin = effectiveSafeMargin();
+  const bool has_local = map.hasLocalEsdf();
+  const bool has_static_esdf = map.hasStaticEsdf();
+
+  // 全局通道通行半径（使用车体真实半宽 + margin，消除斜走廊 45° 航向锯齿假卡死，
+  // 且保持 2D 网格 <10ms 极速搜索；转角姿态与 30cm 偏心车尾保护由势场 + 视线剪枝 + MINCO SE(2) 多圆盘精确执行）
+  const double body_half_w = fp.isBox() ? fp.halfWidth() : cfg_.robot_radius;
+  const double pass_radius = body_half_w + margin;
+  const double safe_radius = body_half_w + safe_margin;
+  // 静态实墙核硬阻挡半径：旋转中心到静态实墙距离 < static_hard_wall_r 绝对禁止穿越（杜绝翻墙去盲区绕圈）
+  const double static_hard_wall_r = std::max(0.18, body_half_w - 0.04);
 
   double min_x = std::min(start.x(), goal.x()) - cfg_.window_padding_m;
   double max_x = std::max(start.x(), goal.x()) + cfg_.window_padding_m;
   double min_y = std::min(start.y(), goal.y()) - cfg_.window_padding_m;
   double max_y = std::max(start.y(), goal.y()) + cfg_.window_padding_m;
 
-  // 若目标极远，先将搜索窗裁到最大跨度内并把窗口目标投影至窗边缘，支持长距离滚动逼近
   Eigen::Vector2d eff_goal = goal;
   if ((max_x - min_x) > cfg_.max_window_span_m || (max_y - min_y) > cfg_.max_window_span_m) {
     const Eigen::Vector2d dir = (goal - start).normalized();
@@ -93,19 +137,25 @@ bool AStarPlanner::searchWithMargin(const GridEsdfMap& map,
   const int s_idx = flat(sx, sy);
   const int g_idx = flat(gx, gy);
 
-  // 若终点位于实时激光硬障碍内，无法到达；若仅在静态图占用内但未落入实时激光硬障碍，允许靠近
-  if (map.isInLocalEsdf(eff_goal.x(), eff_goal.y()) &&
-      map.queryDistance(eff_goal.x(), eff_goal.y()) < clearance) {
+  // 若终点位于实时激光硬障碍内，判定不可达
+  if (has_local && map.isInLocalEsdf(eff_goal.x(), eff_goal.y()) &&
+      map.queryDistance(eff_goal.x(), eff_goal.y()) < pass_radius) {
     return false;
   }
 
-  const double start_esdf_dist = map.queryDistance(start.x(), start.y());
-  const bool start_in_tight = start_esdf_dist < clearance;
+  const double start_local_d = has_local ? map.queryDistance(start.x(), start.y()) : 5.0;
+  const bool start_in_local_tight = start_local_d < pass_radius;
+  const double start_static_d = has_static_esdf ? map.queryStaticDistance(start.x(), start.y()) : 5.0;
+  const bool start_in_static_tight = start_static_d < static_hard_wall_r;
+  // 脱困半径严格限制在 0.45m 以内，且脱困方向绝不允许跨过任何静态实墙核 (static_d < 0.12m)！
+  constexpr double kMaxEscapeDist = 0.45;
+  constexpr double kNeverCrossWallCore = 0.12;
 
   const int total = w * h;
   constexpr double kInf = std::numeric_limits<double>::infinity();
   std::vector<double> g_cost(static_cast<size_t>(total), kInf);
   std::vector<int> parent(static_cast<size_t>(total), -1);
+  std::vector<int8_t> parent_dir(static_cast<size_t>(total), -1);
   std::vector<uint8_t> closed(static_cast<size_t>(total), 0);
 
   auto heuristic = [&](int ix, int iy) {
@@ -115,12 +165,6 @@ bool AStarPlanner::searchWithMargin(const GridEsdfMap& map,
   std::priority_queue<QueueNode, std::vector<QueueNode>, std::greater<QueueNode>> pq;
   g_cost[s_idx] = 0.0;
   pq.push(QueueNode{heuristic(sx, sy), s_idx});
-
-  static constexpr int kDx[8] = {1, -1, 0, 0, 1, 1, -1, -1};
-  static constexpr int kDy[8] = {0, 0, 1, -1, 1, -1, 1, -1};
-  static constexpr double kStep[8] = {1.0, 1.0, 1.0, 1.0,
-                                      1.41421356237, 1.41421356237,
-                                      1.41421356237, 1.41421356237};
 
   int expansions = 0;
   bool found = false;
@@ -139,8 +183,9 @@ bool AStarPlanner::searchWithMargin(const GridEsdfMap& map,
     const int cx = cur.idx % w;
     const int cy = cur.idx / w;
     const double cur_g = g_cost[cur.idx];
+    const int8_t prev_d = parent_dir[cur.idx];
 
-    for (int dir = 0; dir < 8; ++dir) {
+    for (int dir = 0; dir < kNumDirs; ++dir) {
       const int nx = cx + kDx[dir];
       const int ny = cy + kDy[dir];
       if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
@@ -148,31 +193,69 @@ bool AStarPlanner::searchWithMargin(const GridEsdfMap& map,
       if (closed[n_idx]) continue;
 
       const Eigen::Vector2d wp = toWorld(nx, ny);
-      const double esdf_d = map.queryDistance(wp.x(), wp.y());
+      const double local_d = has_local ? map.queryDistance(wp.x(), wp.y()) : 5.0;
+      const double static_d = has_static_esdf ? map.queryStaticDistance(wp.x(), wp.y()) : 5.0;
 
-      // 实时激光局部 ESDF 硬避障判定（若起车时贴障，允许向远离障碍的方向脱困）
-      if (map.isInLocalEsdf(wp.x(), wp.y()) && esdf_d < clearance) {
-        const bool escaping = start_in_tight &&
-                              (wp - start).norm() < (clearance + 0.20) &&
-                              esdf_d >= start_esdf_dist - 0.02;
-        if (!escaping) continue;
+      // 1. 静态实墙绝对硬禁穿（有实时激光时生效，彻底根治“翻穿水泥墙去盲区隔壁绕圈”）
+      if (has_local && has_static_esdf && map.isInStaticMap(wp.x(), wp.y())) {
+        if (!map.isClearedByLiveRay(wp.x(), wp.y())) {
+          // 实墙核心 (static_d < 0.12m) 在任何情况下（包括脱困）都严禁踩入！
+          if (static_d < kNeverCrossWallCore) continue;
+          if (static_d < static_hard_wall_r) {
+            const bool escaping_s = start_in_static_tight &&
+                                    (wp - start).norm() < kMaxEscapeDist &&
+                                    static_d > start_static_d + 0.01;
+            if (!escaping_s) continue;
+          }
+        }
       }
 
-      double step_cost = kStep[dir] * res;
-      // 局部 ESDF 近障平滑惩罚
-      if (esdf_d < cfg_.safe_distance) {
-        const double pen = (cfg_.safe_distance - esdf_d) / std::max(cfg_.safe_distance, 0.1);
-        step_cost += cfg_.esdf_proximity_weight * pen * pen * res;
+      // 2. 实时局部 ESDF 硬避障判定（若起车贴障，仅允许在 0.45m 内往远离障碍方向脱困）
+      if (has_local && map.isInLocalEsdf(wp.x(), wp.y()) && local_d < pass_radius) {
+        if (local_d < kNeverCrossWallCore) continue;
+        const bool escaping_l = start_in_local_tight &&
+                                (wp - start).norm() < kMaxEscapeDist &&
+                                local_d > start_local_d + 0.01;
+        if (!escaping_l) continue;
       }
-      // 静态 2D 图软先验代价（高代价引导走已知走廊，但不硬封死，允许靠近由实时感知验证）
-      if (map.isStaticOccupied(wp.x(), wp.y())) {
-        step_cost += cfg_.static_obstacle_penalty * res;
+
+      const double seg_len = kStep[dir] * res;
+      double step_cost = seg_len;
+
+      // 3. 航向平滑惩罚（偏好大通过角顺滑弧线，减少折角锯齿）
+      if (prev_d >= 0 && prev_d != dir) {
+        int d_idx = std::abs(dir - prev_d);
+        if (d_idx > 4) d_idx = 8 - d_idx;
+        step_cost += cfg_.heading_change_penalty * static_cast<double>(d_idx) * res;
+      }
+
+      // 4. 实时局部 ESDF 强居中势场（离障越近斥力按平方陡增，杜绝擦边走）
+      if (has_local && local_d < safe_radius) {
+        const double denom = std::max(0.12, safe_radius - pass_radius);
+        const double pen = std::clamp((safe_radius - local_d) / denom, 0.0, 2.5);
+        step_cost += cfg_.esdf_proximity_weight * pen * pen * seg_len;
+      }
+
+      // 5. 静态 2D 图 ESDF 居中势场 + 外摆大通过角引导
+      if (has_static_esdf && map.isInStaticMap(wp.x(), wp.y())) {
+        if (static_d < pass_radius) {
+          const double depth =
+              1.0 + std::clamp((pass_radius - static_d) / std::max(0.08, margin), 0.0, 2.5);
+          step_cost += cfg_.static_obstacle_penalty * depth * seg_len;
+        } else if (static_d < safe_radius) {
+          const double denom = std::max(0.12, safe_radius - pass_radius);
+          const double pen_s = (safe_radius - static_d) / denom;
+          step_cost += 0.90 * cfg_.esdf_proximity_weight * pen_s * pen_s * seg_len;
+        }
+      } else if (map.isStaticOccupied(wp.x(), wp.y())) {
+        step_cost += cfg_.static_obstacle_penalty * seg_len;
       }
 
       const double tentative = cur_g + step_cost;
       if (tentative < g_cost[n_idx]) {
         g_cost[n_idx] = tentative;
         parent[n_idx] = cur.idx;
+        parent_dir[n_idx] = static_cast<int8_t>(dir);
         pq.push(QueueNode{tentative + heuristic(nx, ny), n_idx});
       }
     }
@@ -191,24 +274,62 @@ bool AStarPlanner::searchWithMargin(const GridEsdfMap& map,
     rev.front() = start;
     rev.back() = eff_goal;
   }
+
+  // 计算平滑全局姿态角 raw_yaws（用局部前向 3 格割线消除 8 邻域阶梯抖动）
+  std::vector<double> yaws(rev.size(), 0.0);
+  for (size_t i = 0; i < rev.size(); ++i) {
+    const size_t i0 = (i >= 2) ? (i - 2) : 0;
+    const size_t i1 = std::min(rev.size() - 1, i + 2);
+    const Eigen::Vector2d d = rev[i1] - rev[i0];
+    if (d.norm() > 1e-4) {
+      yaws[i] = std::atan2(d.y(), d.x());
+    } else if (i > 0) {
+      yaws[i] = yaws[i - 1];
+    } else if (std::isfinite(start_yaw)) {
+      yaws[i] = start_yaw;
+    }
+  }
+  if (!yaws.empty() && std::isfinite(start_yaw)) {
+    yaws.front() = start_yaw;
+  }
+
   out_raw = std::move(rev);
+  out_yaws = std::move(yaws);
   return out_raw.size() >= 2;
 }
 
 bool AStarPlanner::isLineLocallyFree(const GridEsdfMap& map,
                                      const Eigen::Vector2d& a,
                                      const Eigen::Vector2d& b,
-                                     double clearance) const {
-  const double dist = (b - a).norm();
+                                     double margin) const {
+  const Eigen::Vector2d diff = b - a;
+  const double dist = diff.norm();
+  if (dist < 1e-6) return true;
+  const double cs = diff.x() / dist;
+  const double sn = diff.y() / dist;
+
+  // 视线剪枝带额外防擦边净空，保留走廊居中与外摆转弯锚点，绝不削切墙角！
+  const double prune_margin = margin + std::max(0.0, cfg_.prune_extra_margin);
+  const RobotFootprint fp = effectiveFootprint();
+  const bool has_local = map.hasLocalEsdf();
+  const bool has_static_esdf = map.hasStaticEsdf();
+  auto in_local = [&](double x, double y) { return map.isInLocalEsdf(x, y); };
+  auto query_local = [&](double x, double y) { return map.queryDistance(x, y); };
+  auto in_static = [&](double x, double y) { return map.isInStaticMap(x, y); };
+  auto query_static = [&](double x, double y) { return map.queryStaticDistance(x, y); };
+
   const int steps = std::max(1, static_cast<int>(std::ceil(dist / 0.05)));
   for (int i = 1; i < steps; ++i) {
     const double t = static_cast<double>(i) / static_cast<double>(steps);
-    const Eigen::Vector2d p = a + t * (b - a);
-    if (map.isInLocalEsdf(p.x(), p.y()) && map.queryDistance(p.x(), p.y()) < clearance) {
+    const Eigen::Vector2d p = a + t * diff;
+    if (has_local && !fp.isCollisionFree(p, cs, sn, prune_margin, in_local, query_local)) {
       return false;
     }
-    // 视线剪枝同时不穿越静态障碍，除非原折线本来就在穿静态软障
-    if (map.isStaticOccupied(p.x(), p.y())) {
+    if (has_static_esdf) {
+      if (!fp.isCollisionFree(p, cs, sn, prune_margin, in_static, query_static)) {
+        return false;
+      }
+    } else if (map.isStaticOccupied(p.x(), p.y())) {
       return false;
     }
   }
@@ -218,7 +339,7 @@ bool AStarPlanner::isLineLocallyFree(const GridEsdfMap& map,
 std::vector<Eigen::Vector2d> AStarPlanner::pruneAndResample(
     const GridEsdfMap& map,
     const std::vector<Eigen::Vector2d>& raw,
-    double clearance,
+    double margin,
     bool& reaches_final_goal) const {
   if (raw.size() <= 2) {
     reaches_final_goal = true;
@@ -243,14 +364,14 @@ std::vector<Eigen::Vector2d> AStarPlanner::pruneAndResample(
     window.push_back(raw[i]);
   }
 
-  // 2. 贪心视线剪枝（保留转角锚点）
+  // 2. 贪心视线剪枝（带额外防擦边净空，保留宽裕转弯锚点）
   std::vector<Eigen::Vector2d> pruned;
   pruned.push_back(window.front());
   size_t anchor = 0;
   while (anchor + 1 < window.size()) {
     size_t best = anchor + 1;
     for (size_t j = window.size() - 1; j > anchor + 1; --j) {
-      if (isLineLocallyFree(map, window[anchor], window[j], clearance)) {
+      if (isLineLocallyFree(map, window[anchor], window[j], margin)) {
         best = j;
         break;
       }

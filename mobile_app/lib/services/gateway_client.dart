@@ -35,6 +35,8 @@ Future<TransportSocket> _defaultConnector(String url) async {
 class GatewayClient {
   final SocketConnector _connector;
   final void Function(RobotStatus status) onStatus;
+  final void Function(DiagnosticsSnapshot diagnostics)? onDiagnostics;
+  final void Function(PlanPathsData paths)? onPath;
   final void Function(MapFrameData map) onMap;
   final void Function(String event, Map<String, dynamic> payload) onEvent;
   final void Function(bool connected) onConnectionChanged;
@@ -49,6 +51,8 @@ class GatewayClient {
 
   GatewayClient({
     required this.onStatus,
+    this.onDiagnostics,
+    this.onPath,
     required this.onMap,
     required this.onEvent,
     required this.onConnectionChanged,
@@ -151,6 +155,10 @@ class GatewayClient {
     final frameType = decoded['type'] as String?;
     if (frameType == 'status') {
       onStatus(RobotStatus.fromJson(decoded));
+    } else if (frameType == 'diagnostics') {
+      onDiagnostics?.call(DiagnosticsSnapshot.fromJson(decoded));
+    } else if (frameType == 'path') {
+      onPath?.call(PlanPathsData.fromJson(decoded));
     } else if (frameType == 'map') {
       onMap(MapFrameData.fromJson(decoded));
     } else if (frameType == 'ack') {

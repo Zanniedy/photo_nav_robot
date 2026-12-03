@@ -1,0 +1,29 @@
+[Unit]
+Description=Max Robot Mid-70 Navigation, Patrol Greeting & Gateway Service
+After=network-online.target time-sync.target bluetooth.target sound.target
+Wants=network-online.target time-sync.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=sunrise
+Group=sunrise
+WorkingDirectory=/home/sunrise/max_robot
+Environment=HOME=/home/sunrise
+Environment=USER=sunrise
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=/home/sunrise/max_robot/cleanup_ros_env.sh
+ExecStart=/home/sunrise/max_robot/start_gateway_service.sh
+ExecStopPost=/home/sunrise/max_robot/cleanup_ros_env.sh
+KillMode=control-group
+KillSignal=SIGINT
+SuccessExitStatus=SIGINT SIGTERM 130 143
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

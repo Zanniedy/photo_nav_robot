@@ -13,8 +13,10 @@ from robot_remote.protocol import (
     RequestEnvelope,
     SysState,
     make_ack,
+    make_diagnostics,
     make_event,
     make_map_frame,
+    make_path_frame,
     make_status,
     require_finite_float,
     validate_identifier,
@@ -56,6 +58,8 @@ class Dispatcher:
         self._events: list[dict[str, Any]] = []
         self._last_live_grid_seq: int = -1
         self._last_nav_pgm_mtime_ns: int | None = None
+        self._last_path_seq: int = -1
+        self._last_path_non_empty: bool = False
 
         # 遥控状态与 300ms 看门狗
         self._teleop_active = False
@@ -195,6 +199,60 @@ class Dispatcher:
                 task=self.runner.snapshot(),
             )
 
+    def diagnostics_frame(self) -> dict[str, Any]:
+        with self._lock:
+            active_group = self.supervisor.active_group()
+            estopped = self._estopped
+        getter = getattr(self.adapter, 'get_diagnostics', None)
+        modules: list[dict[str, Any]] = []
+        if callable(getter):
+            modules = list(getter(active_group=active_group, estopped=estopped))
+        errors = [m for m in modules if m.get('status') == 'error']
+        warns = [m for m in modules if m.get('status') == 'warn']
+        if errors:
+            overall = 'error'
+            names = '、'.join(str(m.get('name', m.get('id', ''))) for m in errors[:2])
+            summary = f'{len(errors)} 项异常：{names}'
+        elif warns:
+            overall = 'warn'
+            names = '、'.join(str(m.get('name', m.get('id', ''))) for m in warns[:2])
+            summary = f'{len(warns)} 项注意：{names}'
+        else:
+            overall = 'ok'
+            active_cnt = sum(1 for m in modules if m.get('status') == 'ok')
+            summary = f'运行正常（{active_cnt}/{len(modules)} 项活跃）'
+        return make_diagnostics(
+            overall=overall,
+            summary=summary,
+            modules=modules,
+            ts=time.time(),
+        )
+
+    def current_path_frame(self) -> dict[str, Any]:
+        with self._lock:
+            active_nav = self.supervisor.active_group() == 'navigation'
+        getter = getattr(self.adapter, 'get_plan_paths', None)
+        if not active_nav or not callable(getter):
+            return make_path_frame([], [])
+        _, g_pts, l_pts = getter()
+        return make_path_frame(g_pts, l_pts)
+
+    def poll_path_frame(self) -> dict[str, Any] | None:
+        with self._lock:
+            active_nav = self.supervisor.active_group() == 'navigation'
+            getter = getattr(self.adapter, 'get_plan_paths', None)
+            if not active_nav or not callable(getter):
+                if self._last_path_non_empty:
+                    self._last_path_non_empty = False
+                    return make_path_frame([], [])
+                return None
+            seq, g_pts, l_pts = getter()
+            if seq == self._last_path_seq:
+                return None
+            self._last_path_seq = seq
+            self._last_path_non_empty = bool(g_pts or l_pts)
+            return make_path_frame(g_pts, l_pts)
+
     def drain_events(self) -> list[dict[str, Any]]:
         with self._lock:
             out = list(self._events)
@@ -308,6 +366,9 @@ class Dispatcher:
 
         if cmd == Cmd.GET_STATUS:
             return self.status_frame()
+
+        if cmd == Cmd.GET_DIAGNOSTICS:
+            return self.diagnostics_frame()
 
         if cmd == Cmd.ESTOP:
             self._stop_teleop_locked()
@@ -717,9 +778,19 @@ class Dispatcher:
             sid = str(d.get('session_id', '') or '').strip() or None
             ext = require_finite_float(d, 'extend_s') if d.get('extend_s') is not None else None
             res = self.greeter.heartbeat_external(session_id=sid, extend_s=ext)
-            if not res.get('accepted'):
-                raise CommandError(ErrCode.INVALID_STATE, str(res.get('reason', '无活动交互会话')))
-            return res
+            if res.get('accepted'):
+                return {'alive': True, 'interaction_state': 'waiting_external', **res}
+            # 未指定 session_id 时，5001 兼作常驻保活心跳帧，空闲期也返回 ok=True 防止误判脱机
+            if sid is None:
+                snap = self.greeter.snapshot()
+                return {
+                    'alive': True,
+                    'accepted': False,
+                    'interaction_state': snap.get('state', 'idle'),
+                    'session_id': snap.get('session_id'),
+                    'remaining_timeout_s': snap.get('remaining_timeout_s', 0.0),
+                }
+            raise CommandError(ErrCode.INVALID_STATE, str(res.get('reason', '无活动交互会话')))
 
         if cmd == Cmd.INTERACTION_DONE:
             sid = str(d.get('session_id', '') or '').strip() or None

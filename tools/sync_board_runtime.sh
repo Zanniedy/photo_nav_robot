@@ -48,9 +48,15 @@ rsync -az \
   "${REPO_ROOT}/ros_ws/src/planning/robot_nav/config/" \
   "${BOARD_TARGET}:${REMOTE_ROOT}/ros_ws/src/planning/robot_nav/config/"
 
-rsync -az \
-  "${REPO_ROOT}/ros_ws/src/processing/zhao_lio/zhao_lio_ros2/config/" \
-  "${BOARD_TARGET}:${REMOTE_ROOT}/ros_ws/src/processing/zhao_lio/zhao_lio_ros2/config/"
+rsync -az --delete \
+  --exclude='__pycache__' --exclude='.pytest_cache' --exclude='*.pyc' \
+  "${REPO_ROOT}/ros_ws/src/processing/zhao_lio/zhao_lio_backend/" \
+  "${BOARD_TARGET}:${REMOTE_ROOT}/ros_ws/src/processing/zhao_lio/zhao_lio_backend/"
+
+rsync -az --delete \
+  --exclude='__pycache__' --exclude='.pytest_cache' --exclude='*.pyc' \
+  "${REPO_ROOT}/ros_ws/src/processing/zhao_lio/zhao_lio_ros2/" \
+  "${BOARD_TARGET}:${REMOTE_ROOT}/ros_ws/src/processing/zhao_lio/zhao_lio_ros2/"
 
 rsync -az \
   --exclude='__pycache__' --exclude='.pytest_cache' --exclude='*.pyc' \
@@ -82,6 +88,11 @@ echo "[2/3] 板端停止旧会话、清理 FastDDS 共享内存并构建 install
 ssh "${BOARD_TARGET}" 'bash -s' <<'REMOTE_EOF'
 set -eo pipefail
 
+# 若已安装开机自启 systemd 服务，先优雅停止避免构建期间被自动拉起
+if systemctl is-active --quiet max-robot-gateway.service 2>/dev/null; then
+  sudo systemctl stop max-robot-gateway.service || true
+fi
+
 # 使用字符类避免 pkill -f 误匹配当前 ssh bash 命令行；清理所有底座与会话子进程后再清 FastDDS SHM
 ROS_PROCS="[r]os2 launch|[r]os2 topic pub.*estop|[m]obile_gateway|[r]obot_bridge_node|[l]ivox_ros2_driver_node|[i]nput_node|[p]ointcloud_to_laserscan|[z]hao_lio_node|[p]lanner_mpc_node|[p]lanner_server|[m]ap_server|[l]ifecycle_manager|[l]ocal_path_controller|[c]ompute_path_to_goal|[l]ocalization_gate|[s]tatic_transform_publisher|[m]ap_3d_to_2d|[c]amera_node|[p]erson_tracker|[l]ed_node"
 pkill -TERM -f "$ROS_PROCS" || true
@@ -111,17 +122,20 @@ source /opt/ros/humble/setup.bash
 if [[ -f "$HOME/max_robot/ros_ws/install_mid70/local_setup.bash" ]]; then
   source "$HOME/max_robot/ros_ws/install_mid70/local_setup.bash"
 fi
+if [[ -f "$HOME/max_robot/ros_ws/install_cross9/local_setup.bash" ]]; then
+  source "$HOME/max_robot/ros_ws/install_cross9/local_setup.bash"
+fi
 set -u
 
 cd "$HOME/max_robot/ros_ws"
 MAKEFLAGS="-j2" colcon build \
   --parallel-workers 2 \
   --merge-install \
-  --allow-overriding robot_bringup robot_bridge robot_planner_mpc robot_control robot_remote \
+  --allow-overriding robot_bringup robot_bridge robot_planner_mpc robot_control robot_remote zhao_lio_backend zhao_lio_ros2 \
   --build-base build_runtime \
   --install-base install_runtime \
-  --packages-select robot_bringup robot_bridge robot_planner_mpc robot_control robot_remote \
-  --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+  --packages-select robot_bringup robot_bridge robot_planner_mpc robot_control robot_remote zhao_lio_backend zhao_lio_ros2 \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DBUILD_PCD_TOOLS=OFF
 
 # 将 robot_nav 最新 Python 脚本、配置与 launch 同步进板端既有 robot_nav 安装前缀，免重编 C++
 for legacy_prefix in "$HOME/max_robot/ros_ws/install_cross9" "$HOME/max_robot/ros_ws/install_cross8" "$HOME/max_robot/ros_ws/install_mid70" "$HOME/max_robot/ros_ws/install_mid70/robot_nav" "$HOME/max_robot/ros_ws/install_mid70/zhao_lio_ros2"; do

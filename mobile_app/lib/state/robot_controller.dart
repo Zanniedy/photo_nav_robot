@@ -26,6 +26,9 @@ class RobotController extends ChangeNotifier {
   bool _disposed = false;
 
   RobotStatus _status = const RobotStatus();
+  DiagnosticsSnapshot? _diagnostics;
+  DateTime? _diagnosticsUpdatedAt;
+  PlanPathsData _planPaths = const PlanPathsData();
   MapFrameData? _mapData;
   ui.Image? _mapImage;
   List<MapSummary> _savedMaps = const [];
@@ -53,6 +56,8 @@ class RobotController extends ChangeNotifier {
     _client = GatewayClient(
       connector: connector,
       onStatus: _handleStatus,
+      onDiagnostics: _handleDiagnostics,
+      onPath: _handlePathFrame,
       onMap: _handleMapFrame,
       onEvent: _handleEvent,
       onConnectionChanged: _handleConnection,
@@ -67,6 +72,9 @@ class RobotController extends ChangeNotifier {
   String get wsUrl => 'ws://$_hostIp:$_port';
   bool get connected => _connected;
   RobotStatus get status => _status;
+  DiagnosticsSnapshot? get diagnostics => _diagnostics;
+  DateTime? get diagnosticsUpdatedAt => _diagnosticsUpdatedAt;
+  PlanPathsData get planPaths => _planPaths;
   MapFrameData? get mapData => _mapData;
   ui.Image? get mapImage => _mapImage;
   List<MapSummary> get savedMaps => _savedMaps;
@@ -180,8 +188,37 @@ class RobotController extends ChangeNotifier {
       }
     } else {
       _stopJoystickTimerOnly();
+      _diagnostics = null;
+      _diagnosticsUpdatedAt = null;
+      _planPaths = const PlanPathsData();
     }
     _safeNotify();
+  }
+
+  void _handleDiagnostics(DiagnosticsSnapshot next) {
+    if (_disposed) return;
+    _diagnostics = next;
+    _diagnosticsUpdatedAt = DateTime.now();
+    _safeNotify();
+  }
+
+  void _handlePathFrame(PlanPathsData next) {
+    if (_disposed) return;
+    _planPaths = next;
+    _safeNotify();
+  }
+
+  Future<void> refreshDiagnostics() async {
+    if (!_connected) return;
+    final reply = await _client.sendCommand(
+      Cmd.getDiagnostics,
+      timeout: const Duration(seconds: 5),
+    );
+    if (!_disposed && reply.ok && reply.data.isNotEmpty) {
+      _diagnostics = DiagnosticsSnapshot.fromJson(reply.data);
+      _diagnosticsUpdatedAt = DateTime.now();
+      _safeNotify();
+    }
   }
 
   Future<OtaVersionInfo?> refreshOtaInfo() async {
@@ -204,6 +241,7 @@ class RobotController extends ChangeNotifier {
       _lastInitialPose = null;
     }
     if (prevState != next.state && next.state == SysState.idle) {
+      _planPaths = const PlanPathsData();
       refreshMaps();
     }
     // 多设备接入同步：新设备连上正在建图/重定位/导航中的机器人时，自动拉取当前车端地图与标点数据

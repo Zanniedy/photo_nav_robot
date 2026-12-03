@@ -74,3 +74,65 @@ TEST(GridEsdfMap, Update160x160IsFast) {
   EXPECT_LT(ms, 10.0);
   EXPECT_NEAR(map.queryDistance(0.0, 0.0), 2.5, 0.08);
 }
+
+TEST(GridEsdfMap, RemembersSidePillarOutOfFovAndClearsViaRaycast) {
+  GridEsdfMap map;
+  const Eigen::Vector2d robot(0.0, 0.0);
+  const Eigen::Vector2d pillar(0.625, 0.525);  // 位于右前侧的柱子
+
+  // t = 10.0s：Mid-70 前向视场看到柱子
+  map.updateLocalScanPointsWithMemory(
+      robot, robot, {pillar}, {Eigen::Vector2d(0.50, 0.42)}, 10.0, 8.0, 4.0, 0.05);
+  EXPECT_LT(map.queryDistance(pillar.x(), pillar.y()), 0.05);
+  EXPECT_EQ(map.rememberedObstacleCount(), 1u);
+
+  // t = 13.0s：机器人微转后柱子进入 Mid-70 侧方盲区（本帧障碍不含柱子，前向射线未穿过柱子）
+  map.updateLocalScanPointsWithMemory(
+      Eigen::Vector2d(0.3, 0.0),
+      Eigen::Vector2d(0.3, 0.0),
+      {Eigen::Vector2d(2.5, 0.0)},
+      {Eigen::Vector2d(2.35, 0.0)},
+      13.0, 8.0, 4.0, 0.05);
+  // 侧方柱子必须仍被记忆，ESDF 距离仍接近 0，防止蹭柱子
+  EXPECT_LT(map.queryDistance(pillar.x(), pillar.y()), 0.05);
+
+  // t = 14.0s：假设动态人离开，一条真实有限射线从 (0, 0) 直接穿过柱子原位置到 (1.8, 1.5)
+  map.updateLocalScanPointsWithMemory(
+      robot,
+      robot,
+      {Eigen::Vector2d(1.8, 1.5)},
+      {Eigen::Vector2d(1.65, 1.38)},
+      14.0, 8.0, 4.0, 0.05);
+  // 视场内实测空闲射线应立即清除该格记忆
+  EXPECT_GT(map.queryDistance(pillar.x(), pillar.y()), 0.8);
+
+  // 再次放入侧方柱子并验证超过 memory_sec (8.0s) 后自动过期
+  map.updateLocalScanPointsWithMemory(robot, robot, {pillar}, {}, 20.0, 8.0, 4.0, 0.05);
+  EXPECT_LT(map.queryDistance(pillar.x(), pillar.y()), 0.05);
+  map.updateLocalScanPointsWithMemory(robot, robot, {}, {}, 28.5, 8.0, 4.0, 0.05);
+  EXPECT_EQ(map.rememberedObstacleCount(), 0u);
+  EXPECT_GE(map.queryDistance(pillar.x(), pillar.y()), 4.5);
+}
+
+TEST(GridEsdfMap, StaticMapComputesExactEsdfAndGradient) {
+  GridEsdfMap map;
+  // 40x40 静态图 (res=0.10m, origin=(0,0))，在 col=10, row=10 (中心 (1.05, 1.05)) 放单个障碍
+  const int w = 40, h = 40;
+  std::vector<uint8_t> occ(w * h, 0);
+  occ[10 * w + 10] = 1;
+  map.setStaticGridForTest(w, h, 0.10, 0.0, 0.0, occ);
+
+  ASSERT_TRUE(map.hasStaticEsdf());
+  double d = 0.0;
+  Eigen::Vector2d g = Eigen::Vector2d::Zero();
+  map.queryStaticDistanceAndGrad(2.05, 1.05, d, g);
+  EXPECT_NEAR(d, 1.0, 0.03);
+  EXPECT_NEAR(g.x(), 1.0, 0.06);
+  EXPECT_NEAR(g.y(), 0.0, 0.06);
+
+  map.queryStaticDistanceAndGrad(2.05, 2.05, d, g);
+  EXPECT_NEAR(d, std::sqrt(2.0), 0.04);
+  EXPECT_NEAR(g.x(), std::sqrt(0.5), 0.06);
+  EXPECT_NEAR(g.y(), std::sqrt(0.5), 0.06);
+}
+

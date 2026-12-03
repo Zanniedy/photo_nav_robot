@@ -1,5 +1,6 @@
 class Cmd {
   static const int getStatus = 100;
+  static const int getDiagnostics = 101;
   static const int startMapping = 1001;
   static const int recordPoint = 1002;
   static const int deletePoint = 1003;
@@ -306,6 +307,100 @@ class CommandReply {
       code: (json['code'] as String?) ?? 'INTERNAL_ERROR',
       msg: (json['msg'] as String?) ?? '',
       data: (json['data'] as Map<String, dynamic>?) ?? const <String, dynamic>{},
+    );
+  }
+}
+
+class ModuleHealth {
+  final String id;
+  final String name;
+  final String status; // 'ok' | 'warn' | 'error' | 'idle'
+  final double? hz;
+  final String detail;
+
+  const ModuleHealth({
+    required this.id,
+    required this.name,
+    required this.status,
+    required this.detail,
+    this.hz,
+  });
+
+  factory ModuleHealth.fromJson(Map<String, dynamic> json) {
+    final rawHz = json['hz'];
+    return ModuleHealth(
+      id: (json['id'] as String?) ?? '',
+      name: (json['name'] as String?) ?? '',
+      status: (json['status'] as String?) ?? 'idle',
+      hz: rawHz is num ? rawHz.toDouble() : null,
+      detail: (json['detail'] as String?) ?? '',
+    );
+  }
+}
+
+class DiagnosticsSnapshot {
+  final double ts;
+  final String overall; // 'ok' | 'warn' | 'error'
+  final String summary;
+  final List<ModuleHealth> modules;
+
+  const DiagnosticsSnapshot({
+    required this.ts,
+    required this.overall,
+    required this.summary,
+    required this.modules,
+  });
+
+  int get errorCount => modules.where((m) => m.status == 'error').length;
+  int get warnCount => modules.where((m) => m.status == 'warn').length;
+
+  factory DiagnosticsSnapshot.fromJson(Map<String, dynamic> json) {
+    final rawMods = (json['modules'] as List<dynamic>?) ?? const [];
+    return DiagnosticsSnapshot(
+      ts: (json['ts'] as num?)?.toDouble() ?? 0.0,
+      overall: (json['overall'] as String?) ?? 'ok',
+      summary: (json['summary'] as String?) ?? '',
+      modules: rawMods
+          .whereType<Map<String, dynamic>>()
+          .map(ModuleHealth.fromJson)
+          .toList(),
+    );
+  }
+}
+
+class PlanPoint {
+  final double x;
+  final double y;
+
+  const PlanPoint(this.x, this.y);
+}
+
+class PlanPathsData {
+  final List<PlanPoint> globalPath;
+  final List<PlanPoint> localPath;
+
+  const PlanPathsData({
+    this.globalPath = const [],
+    this.localPath = const [],
+  });
+
+  bool get isEmpty => globalPath.isEmpty && localPath.isEmpty;
+
+  static List<PlanPoint> _parseList(dynamic raw) {
+    if (raw is! List) return const [];
+    final out = <PlanPoint>[];
+    for (final item in raw) {
+      if (item is List && item.length >= 2 && item[0] is num && item[1] is num) {
+        out.add(PlanPoint((item[0] as num).toDouble(), (item[1] as num).toDouble()));
+      }
+    }
+    return out;
+  }
+
+  factory PlanPathsData.fromJson(Map<String, dynamic> json) {
+    return PlanPathsData(
+      globalPath: _parseList(json['global']),
+      localPath: _parseList(json['local']),
     );
   }
 }

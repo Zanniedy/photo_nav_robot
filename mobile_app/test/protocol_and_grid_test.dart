@@ -81,4 +81,62 @@ void main() {
     });
     expect(same.hasUpdate, isFalse);
   });
+
+  test('parses diagnostics snapshot and counts module errors/warnings', () {
+    final diag = DiagnosticsSnapshot.fromJson({
+      'type': 'diagnostics',
+      'ts': 1796275000.5,
+      'overall': 'error',
+      'summary': '1 项异常：MID-70 雷达',
+      'modules': [
+        {
+          'id': 'lidar',
+          'name': 'MID-70 雷达',
+          'status': 'error',
+          'hz': 0.0,
+          'detail': '点云断流 5.2s，请检查 MID-70 网线与供电',
+        },
+        {
+          'id': 'chassis_imu',
+          'name': '底盘串口 / IMU',
+          'status': 'ok',
+          'hz': 200.0,
+          'detail': '200 Hz · 航向 +1.2°',
+        },
+        {
+          'id': 'localization',
+          'name': '3D 定位 (LIO)',
+          'status': 'warn',
+          'hz': null,
+          'detail': '重定位中',
+        },
+      ],
+    });
+    expect(diag.overall, 'error');
+    expect(diag.errorCount, 1);
+    expect(diag.warnCount, 1);
+    expect(diag.modules.length, 3);
+    expect(diag.modules.first.hz, 0.0);
+    expect(diag.modules.last.hz, isNull);
+  });
+
+  test('parses forwarded global and local plan paths', () {
+    final p = PlanPathsData.fromJson({
+      'type': 'path',
+      'global': [
+        [0.0, 0.0],
+        [1.5, 0.4],
+        [3.0, 0.0],
+      ],
+      'local': [
+        [0.0, 0.0],
+        [1.0, 0.3],
+      ],
+    });
+    expect(p.isEmpty, isFalse);
+    expect(p.globalPath.length, 3);
+    expect(p.localPath.length, 2);
+    expect(p.globalPath[1].x, closeTo(1.5, 1e-6));
+    expect(p.globalPath[1].y, closeTo(0.4, 1e-6));
+  });
 }

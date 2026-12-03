@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "robot_planner_mpc/grid_esdf_map.hpp"
+#include "robot_planner_mpc/robot_footprint.hpp"
 
 namespace robot_planner_mpc {
 
@@ -49,6 +50,11 @@ struct MincoS2Config {
   double a_max = 0.45;
   double w_max = 0.75;
   double safe_dist = 0.42;
+  bool use_custom_footprint = false;
+  RobotFootprint footprint = RobotFootprint::fromCircle(0.25);
+  double safe_margin = 0.18;             // 多圆盘模式下，车体表面到障碍的目标安全净空 (m)
+  double static_obs_weight_scale = 0.15; // 局部 ESDF 窗外 (4~6.5m) 静态图软斥力权重缩放
+  double heading_eps = 0.05;             // 切线朝向单位向量平滑正则项 (m/s)
   double rho_time = 0.20;
   double w_obs = 1500.0;
   double w_vel = 2000.0;

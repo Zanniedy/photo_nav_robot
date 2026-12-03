@@ -171,6 +171,7 @@ bool GridEsdfMap::loadStaticMapYaml(const std::string& yaml_path, std::string* e
   static_origin_x_ = origin_x;
   static_origin_y_ = origin_y;
   static_occ_ = std::move(occ);
+  computeStaticEsdf();
   return true;
 }
 
@@ -192,6 +193,7 @@ void GridEsdfMap::setStaticGridForTest(int width, int height, double resolution,
   static_origin_x_ = origin_x;
   static_origin_y_ = origin_y;
   static_occ_ = occ;
+  computeStaticEsdf();
 }
 
 bool GridEsdfMap::isStaticOccupied(double wx, double wy) const {
@@ -202,12 +204,27 @@ bool GridEsdfMap::isStaticOccupied(double wx, double wy) const {
   return static_occ_[static_cast<size_t>(iy) * static_w_ + ix] != 0;
 }
 
+bool GridEsdfMap::isInStaticMap(double wx, double wy) const {
+  if (!hasStaticMap()) return false;
+  const double gx = (wx - static_origin_x_) / static_res_;
+  const double gy = (wy - static_origin_y_) / static_res_;
+  return gx >= 0.0 && gx < static_cast<double>(static_w_) &&
+         gy >= 0.0 && gy < static_cast<double>(static_h_);
+}
+
 bool GridEsdfMap::isInLocalEsdf(double wx, double wy) const {
   if (!hasLocalEsdf()) return false;
   const double gx = (wx - local_origin_x_) / local_res_;
   const double gy = (wy - local_origin_y_) / local_res_;
   return gx >= 0.0 && gx < static_cast<double>(local_w_) &&
          gy >= 0.0 && gy < static_cast<double>(local_h_);
+}
+
+bool GridEsdfMap::isClearedByLiveRay(double wx, double wy) const {
+  if (live_cleared_cells_.empty()) return false;
+  const int32_t gx = static_cast<int32_t>(std::floor(wx / kClearedCellRes));
+  const int32_t gy = static_cast<int32_t>(std::floor(wy / kClearedCellRes));
+  return live_cleared_cells_.find(packWorldCell(gx, gy)) != live_cleared_cells_.end();
 }
 
 void GridEsdfMap::edt1d(const std::vector<double>& f, std::vector<double>& d,
@@ -266,6 +283,71 @@ void GridEsdfMap::edt1d(const std::vector<double>& f, std::vector<double>& d,
   }
 }
 
+int64_t GridEsdfMap::packWorldCell(int32_t gx, int32_t gy) {
+  return (static_cast<int64_t>(gx) << 32) | static_cast<uint32_t>(gy);
+}
+
+void GridEsdfMap::unpackWorldCell(int64_t key, int32_t& gx, int32_t& gy) {
+  gx = static_cast<int32_t>(key >> 32);
+  gy = static_cast<int32_t>(static_cast<uint32_t>(key & 0xFFFFFFFFLL));
+}
+
+void GridEsdfMap::computeEsdf2d(int w, int h, double res, const std::vector<uint8_t>& occ,
+                                bool any_obs, std::vector<double>& out_dist) const {
+  const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+  out_dist.assign(total, default_outside_dist_);
+  if (!any_obs || w <= 0 || h <= 0 || occ.size() != total) {
+    return;
+  }
+
+  constexpr double kInf = 1e18;
+  std::vector<double> col_pass(total, kInf);
+  const int max_dim = std::max(w, h);
+  std::vector<double> f_col(static_cast<size_t>(h)), d_col(static_cast<size_t>(h));
+  std::vector<double> f_row(static_cast<size_t>(w)), d_row(static_cast<size_t>(w));
+  std::vector<double> z(static_cast<size_t>(max_dim + 1));
+  std::vector<int> v(static_cast<size_t>(max_dim));
+
+  // 第一趟：按列（沿 Y 方向）做 1D 精确平方距离变换
+  for (int x = 0; x < w; ++x) {
+    for (int y = 0; y < h; ++y) {
+      f_col[y] = occ[static_cast<size_t>(y) * w + x] ? 0.0 : kInf;
+    }
+    edt1d(f_col, d_col, v, z);
+    for (int y = 0; y < h; ++y) {
+      col_pass[static_cast<size_t>(y) * w + x] = d_col[y];
+    }
+  }
+
+  // 第二趟：按行（沿 X 方向）做 1D 精确平方距离变换
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      f_row[x] = col_pass[static_cast<size_t>(y) * w + x];
+    }
+    edt1d(f_row, d_row, v, z);
+    for (int x = 0; x < w; ++x) {
+      const double dist_m =
+          (d_row[x] >= kInf * 0.5) ? default_outside_dist_ : (std::sqrt(d_row[x]) * res);
+      out_dist[static_cast<size_t>(y) * w + x] = std::min(dist_m, default_outside_dist_);
+    }
+  }
+}
+
+void GridEsdfMap::computeStaticEsdf() {
+  bool any_obs = false;
+  for (uint8_t c : static_occ_) {
+    if (c != 0) {
+      any_obs = true;
+      break;
+    }
+  }
+  computeEsdf2d(static_w_, static_h_, static_res_, static_occ_, any_obs, static_dist_);
+}
+
+void GridEsdfMap::computeLocalEsdfFromOccupancy(bool any_obs) {
+  computeEsdf2d(local_w_, local_h_, local_res_, local_occ_, any_obs, local_dist_);
+}
+
 void GridEsdfMap::updateLocalScanPoints(const Eigen::Vector2d& center_world,
                                         const std::vector<Eigen::Vector2d>& obstacles_world,
                                         double half_size_m,
@@ -296,39 +378,188 @@ void GridEsdfMap::updateLocalScanPoints(const Eigen::Vector2d& center_world,
     }
   }
 
-  local_dist_.assign(total, default_outside_dist_);
-  if (!any_obs) {
+  computeLocalEsdfFromOccupancy(any_obs);
+}
+
+void GridEsdfMap::updateLocalScanPointsWithMemory(
+    const Eigen::Vector2d& center_world,
+    const Eigen::Vector2d& sensor_world,
+    const std::vector<Eigen::Vector2d>& obstacles_world,
+    const std::vector<Eigen::Vector2d>& free_ray_ends_world,
+    double now_sec,
+    double memory_sec,
+    double half_size_m,
+    double resolution_m) {
+  if (memory_sec <= 0.0) {
+    mem_obstacles_.clear();
+    updateLocalScanPoints(center_world, obstacles_world, half_size_m, resolution_m);
     return;
   }
 
-  constexpr double kInf = 1e18;
-  std::vector<double> col_pass(total, kInf);
-  std::vector<double> f(size), d(size), z(size + 1);
-  std::vector<int> v(size);
+  const double res = std::max(0.02, resolution_m);
+  if (std::abs(mem_res_ - res) > 1e-6) {
+    mem_obstacles_.clear();
+    mem_res_ = res;
+  }
 
-  // 第一趟：按列（沿 Y 方向）做 1D 精确平方距离变换
-  for (int x = 0; x < size; ++x) {
-    for (int y = 0; y < size; ++y) {
-      f[y] = local_occ_[static_cast<size_t>(y) * size + x] ? 0.0 : kInf;
-    }
-    edt1d(f, d, v, z);
-    for (int y = 0; y < size; ++y) {
-      col_pass[static_cast<size_t>(y) * size + x] = d[y];
+  const int size = std::max(8, static_cast<int>(std::ceil((2.0 * half_size_m) / res)));
+  const int32_t origin_gx = static_cast<int32_t>(std::floor((center_world.x() - half_size_m) / res));
+  const int32_t origin_gy = static_cast<int32_t>(std::floor((center_world.y() - half_size_m) / res));
+  const double ox = static_cast<double>(origin_gx) * res;
+  const double oy = static_cast<double>(origin_gy) * res;
+
+  local_w_ = size;
+  local_h_ = size;
+  local_res_ = res;
+  local_origin_x_ = ox;
+  local_origin_y_ = oy;
+
+  // 1. 仅沿本帧「实测有限射线」清除历史记忆（Mid-70 侧方/后方盲区无有效回波，绝不被误清）
+  if (!mem_obstacles_.empty() && sensor_world.allFinite()) {
+    const double step = 0.75 * res;
+    const double start_clear = 0.15;
+    for (const auto& end_pt : free_ray_ends_world) {
+      if (!end_pt.allFinite()) continue;
+      const Eigen::Vector2d diff = end_pt - sensor_world;
+      const double len = diff.norm();
+      if (len <= start_clear) continue;
+      const Eigen::Vector2d dir = diff / len;
+      int64_t prev_key = 0;
+      bool has_prev = false;
+      for (double s = start_clear; s <= len; s += step) {
+        const double px = sensor_world.x() + dir.x() * s;
+        const double py = sensor_world.y() + dir.y() * s;
+        const int32_t gx = static_cast<int32_t>(std::floor(px / res));
+        const int32_t gy = static_cast<int32_t>(std::floor(py / res));
+        const int64_t key = packWorldCell(gx, gy);
+        if (has_prev && key == prev_key) continue;
+        prev_key = key;
+        has_prev = true;
+        mem_obstacles_.erase(key);
+        const int32_t cgx = static_cast<int32_t>(std::floor(px / kClearedCellRes));
+        const int32_t cgy = static_cast<int32_t>(std::floor(py / kClearedCellRes));
+        live_cleared_cells_[packWorldCell(cgx, cgy)] = now_sec;
+      }
     }
   }
 
-  // 第二趟：按行（沿 X 方向）做 1D 精确平方距离变换
-  for (int y = 0; y < size; ++y) {
-    for (int x = 0; x < size; ++x) {
-      f[x] = col_pass[static_cast<size_t>(y) * size + x];
-    }
-    edt1d(f, d, v, z);
-    for (int x = 0; x < size; ++x) {
-      const double dist_m = (d[x] >= kInf * 0.5) ? default_outside_dist_
-                                                 : (std::sqrt(d[x]) * res);
-      local_dist_[static_cast<size_t>(y) * size + x] = std::min(dist_m, default_outside_dist_);
-    }
+  // 2. 写入/刷新本帧实测障碍点（命中障碍的格同步移出实测空闲表）
+  for (const auto& pt : obstacles_world) {
+    if (!pt.allFinite()) continue;
+    const int32_t gx = static_cast<int32_t>(std::floor(pt.x() / res));
+    const int32_t gy = static_cast<int32_t>(std::floor(pt.y() / res));
+    mem_obstacles_[packWorldCell(gx, gy)] = now_sec;
+    const int32_t cgx = static_cast<int32_t>(std::floor(pt.x() / kClearedCellRes));
+    const int32_t cgy = static_cast<int32_t>(std::floor(pt.y() / kClearedCellRes));
+    live_cleared_cells_.erase(packWorldCell(cgx, cgy));
   }
+
+  // 2.5 清理过期的实测空闲格（保留 memory_sec + 4s，避免内存增长）
+  const double clear_ttl = std::max(memory_sec + 4.0, 12.0);
+  for (auto it = live_cleared_cells_.begin(); it != live_cleared_cells_.end();) {
+    const double age = now_sec - it->second;
+    if (age > clear_ttl || age < -1.0) {
+      it = live_cleared_cells_.erase(it);
+      continue;
+    }
+    ++it;
+  }
+
+  // 3. 按 TTL 与局部保留窗口裁剪，并将存活记忆障碍投影到 local_occ_
+  const size_t total = static_cast<size_t>(size) * static_cast<size_t>(size);
+  local_occ_.assign(total, 0);
+  const double keep_half = half_size_m + 1.0;
+  bool any_obs = false;
+
+  for (auto it = mem_obstacles_.begin(); it != mem_obstacles_.end();) {
+    const double age = now_sec - it->second;
+    if (age > memory_sec || age < -1.0) {
+      it = mem_obstacles_.erase(it);
+      continue;
+    }
+    int32_t gx = 0, gy = 0;
+    unpackWorldCell(it->first, gx, gy);
+    const double wx = (static_cast<double>(gx) + 0.5) * res;
+    const double wy = (static_cast<double>(gy) + 0.5) * res;
+    if (std::abs(wx - center_world.x()) > keep_half ||
+        std::abs(wy - center_world.y()) > keep_half) {
+      it = mem_obstacles_.erase(it);
+      continue;
+    }
+    const int ix = gx - origin_gx;
+    const int iy = gy - origin_gy;
+    if (ix >= 0 && ix < size && iy >= 0 && iy < size) {
+      local_occ_[static_cast<size_t>(iy) * size + ix] = 1;
+      any_obs = true;
+    }
+    ++it;
+  }
+
+  computeLocalEsdfFromOccupancy(any_obs);
+}
+
+double GridEsdfMap::sampleStaticCell(int ix, int iy) const {
+  ix = std::clamp(ix, 0, static_w_ - 1);
+  iy = std::clamp(iy, 0, static_h_ - 1);
+  return static_dist_[static_cast<size_t>(iy) * static_w_ + ix];
+}
+
+double GridEsdfMap::queryStaticDistance(double wx, double wy) const {
+  if (!hasStaticEsdf()) return default_outside_dist_;
+  const double gx = (wx - static_origin_x_) / static_res_ - 0.5;
+  const double gy = (wy - static_origin_y_) / static_res_ - 0.5;
+  if (gx < -0.5 || gx > static_cast<double>(static_w_) - 0.5 ||
+      gy < -0.5 || gy > static_cast<double>(static_h_) - 0.5) {
+    return default_outside_dist_;
+  }
+  const int x0 = static_cast<int>(std::floor(gx));
+  const int y0 = static_cast<int>(std::floor(gy));
+  const double tx = std::clamp(gx - static_cast<double>(x0), 0.0, 1.0);
+  const double ty = std::clamp(gy - static_cast<double>(y0), 0.0, 1.0);
+
+  const double d00 = sampleStaticCell(x0, y0);
+  const double d10 = sampleStaticCell(x0 + 1, y0);
+  const double d01 = sampleStaticCell(x0, y0 + 1);
+  const double d11 = sampleStaticCell(x0 + 1, y0 + 1);
+
+  const double d0 = d00 * (1.0 - tx) + d10 * tx;
+  const double d1 = d01 * (1.0 - tx) + d11 * tx;
+  return d0 * (1.0 - ty) + d1 * ty;
+}
+
+void GridEsdfMap::queryStaticDistanceAndGrad(double wx, double wy, double& dist,
+                                             Eigen::Vector2d& grad) const {
+  if (!hasStaticEsdf()) {
+    dist = default_outside_dist_;
+    grad.setZero();
+    return;
+  }
+  const double gx = (wx - static_origin_x_) / static_res_ - 0.5;
+  const double gy = (wy - static_origin_y_) / static_res_ - 0.5;
+  if (gx < 0.0 || gx >= static_cast<double>(static_w_ - 1) ||
+      gy < 0.0 || gy >= static_cast<double>(static_h_ - 1)) {
+    dist = queryStaticDistance(wx, wy);
+    grad.setZero();
+    return;
+  }
+
+  const int x0 = static_cast<int>(std::floor(gx));
+  const int y0 = static_cast<int>(std::floor(gy));
+  const double tx = gx - static_cast<double>(x0);
+  const double ty = gy - static_cast<double>(y0);
+
+  const double d00 = sampleStaticCell(x0, y0);
+  const double d10 = sampleStaticCell(x0 + 1, y0);
+  const double d01 = sampleStaticCell(x0, y0 + 1);
+  const double d11 = sampleStaticCell(x0 + 1, y0 + 1);
+
+  const double d0 = d00 * (1.0 - tx) + d10 * tx;
+  const double d1 = d01 * (1.0 - tx) + d11 * tx;
+  dist = d0 * (1.0 - ty) + d1 * ty;
+
+  const double inv_res = 1.0 / static_res_;
+  grad.x() = ((d10 - d00) * (1.0 - ty) + (d11 - d01) * ty) * inv_res;
+  grad.y() = ((d01 - d00) * (1.0 - tx) + (d11 - d10) * tx) * inv_res;
 }
 
 double GridEsdfMap::sampleLocalCell(int ix, int iy) const {

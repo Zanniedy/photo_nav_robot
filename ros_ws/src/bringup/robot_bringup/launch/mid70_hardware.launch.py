@@ -100,7 +100,7 @@ def build_hardware_support_nodes(context):
                     'angle_increment': math.radians(0.5),
                     'min_range': 0.30,
                     'max_range': 10.0,
-                    'min_height': 0.18,
+                    'min_height': 0.35,
                     'max_height': 1.40,
                 }],
             )

@@ -31,8 +31,9 @@ namespace zhao_lio_ros2 {
 // reset_requested() turns true until consumed by the LIO thread.
 class BackendRunner {
  public:
-  BackendRunner(rclcpp::Node& node, const BackendNodeConfig& cfg, const std::string& odom_frame)
-      : node_(node), cfg_(cfg), odom_frame_(odom_frame), backend_(cfg.params) {
+  BackendRunner(rclcpp::Node& node, const BackendNodeConfig& cfg, const std::string& odom_frame,
+                bool imu_rate_pose = false)
+      : node_(node), cfg_(cfg), odom_frame_(odom_frame), backend_(cfg.params), imu_rate_pose_(imu_rate_pose) {
     backend_.set_log_callback([this](const std::string& m) { RCLCPP_INFO(node_.get_logger(), "[三维定位] %s", m.c_str()); });
     backend_.set_reset_callback([this] { reset_.store(true); });
     if (!cfg_.map_path.empty()) {
@@ -123,6 +124,23 @@ class BackendRunner {
 
   bool consume_reset() { return reset_.exchange(false); }
 
+  // Publish map-frame pose at full IMU rate using the latest trusted T_map_odom.
+  void publish_imu_pose(double t, const zhao_lio::State30& s) {
+    zhao_lio_backend::Pose T_map_odom;
+    {
+      std::lock_guard<std::mutex> lk(latest_tf_mutex_);
+      if (!latest_trusted_) return;
+      T_map_odom = latest_T_map_odom_;
+    }
+    const zhao_lio_backend::Pose T_odom_body = zhao_lio_backend::pose_from(s.rot, s.pos);
+    const zhao_lio_backend::Pose T_map_body = T_map_odom * T_odom_body;
+    geometry_msgs::msg::PoseStamped ps;
+    ps.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9));
+    ps.header.frame_id = cfg_.map_frame;
+    to_msg(T_map_body, ps.pose);
+    pub_pose_->publish(ps);
+  }
+
  private:
   struct Item {
     double time = 0;
@@ -151,7 +169,7 @@ class BackendRunner {
           initial_pose = pending_initial_pose_;
           pending_initial_pose_.reset();
         }
-        if (initial_pose) backend_.set_initial_pose(*initial_pose * it.T.inverse());
+        if (initial_pose) backend_.set_initial_body_pose(*initial_pose);
         out = backend_.push(it.time, it.T, it.points, it.session, it.up);
       }
       publish(it.time, out);
@@ -166,6 +184,11 @@ class BackendRunner {
 
   void publish(double t, const zhao_lio_backend::BackendOutput& out) {
     const rclcpp::Time stamp(static_cast<int64_t>(t * 1e9));
+    {
+      std::lock_guard<std::mutex> lk(latest_tf_mutex_);
+      latest_trusted_ = out.trusted;
+      if (out.trusted) latest_T_map_odom_ = out.T_map_odom;
+    }
     std_msgs::msg::String s;
     s.data = std::string(zhao_lio_backend::to_string(out.state)) + (out.trusted ? " trusted" : " untrusted");
     pub_state_->publish(s);
@@ -188,7 +211,7 @@ class BackendRunner {
     ps.header.stamp = stamp;
     ps.header.frame_id = cfg_.map_frame;
     to_msg(out.T_map_body, ps.pose);
-    pub_pose_->publish(ps);
+    if (!imu_rate_pose_) pub_pose_->publish(ps);
     if (out.keyframe) {
       path_.header.stamp = stamp;
       path_.poses.push_back(ps);
@@ -221,6 +244,10 @@ class BackendRunner {
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr srv_save_;
   std::mutex initial_pose_mutex_;
   std::optional<zhao_lio_backend::Pose> pending_initial_pose_;
+  std::mutex latest_tf_mutex_;
+  zhao_lio_backend::Pose latest_T_map_odom_ = zhao_lio_backend::Pose::Identity();
+  bool latest_trusted_ = false;
+  bool imu_rate_pose_ = false;
 };
 
 }  // namespace zhao_lio_ros2

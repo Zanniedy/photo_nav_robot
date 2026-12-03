@@ -61,6 +61,7 @@ class GatewayServer:
         port: int = 8765,
         status_hz: float = 4.0,
         map_interval_s: float = 3.0,
+        diagnostics_hz: float = 0.5,
         apk_path: str | Path | None = None,
         log_fn: Callable[[str], None] | None = None,
     ):
@@ -69,6 +70,7 @@ class GatewayServer:
         self.port = int(port)
         self.status_hz = max(0.5, float(status_hz))
         self.map_interval_s = max(0.1, float(map_interval_s))
+        self.diagnostics_hz = max(0.1, min(2.0, float(diagnostics_hz)))
         self.apk_path = (
             Path(os.path.expanduser(str(apk_path))).resolve()
             if apk_path is not None
@@ -105,6 +107,8 @@ class GatewayServer:
         self._tasks = [
             loop.create_task(self._tick_loop()),
             loop.create_task(self._status_loop()),
+            loop.create_task(self._diagnostics_loop()),
+            loop.create_task(self._path_loop()),
             loop.create_task(self._map_loop()),
         ]
 
@@ -212,6 +216,10 @@ class GatewayServer:
         if method != 'GET':
             return False
 
+        if clean_path == '/api/v1/diagnostics' and method == 'GET':
+            await self._send_http_json(writer, self.dispatcher.diagnostics_frame())
+            return True
+
         if clean_path == '/app/version':
             _, info = self._resolve_apk_info()
             await self._send_http_json(writer, info)
@@ -287,6 +295,21 @@ class GatewayServer:
                 await self._broadcast(dumps_json(self.dispatcher.status_frame()))
             await asyncio.sleep(period)
 
+    async def _diagnostics_loop(self) -> None:
+        period = 1.0 / self.diagnostics_hz
+        while self._running:
+            if self._clients:
+                await self._broadcast(dumps_json(self.dispatcher.diagnostics_frame()))
+            await asyncio.sleep(period)
+
+    async def _path_loop(self) -> None:
+        while self._running:
+            if self._clients:
+                pf = self.dispatcher.poll_path_frame()
+                if pf is not None:
+                    await self._broadcast(dumps_json(pf))
+            await asyncio.sleep(0.5)
+
     async def _map_loop(self) -> None:
         while self._running:
             if self._clients:
@@ -335,6 +358,10 @@ class GatewayServer:
         loop = asyncio.get_running_loop()
         try:
             await ws.send(dumps_json(self.dispatcher.status_frame()))
+            await ws.send(dumps_json(self.dispatcher.diagnostics_frame()))
+            cur_path = self.dispatcher.current_path_frame()
+            if cur_path['global'] or cur_path['local']:
+                await ws.send(dumps_json(cur_path))
             async for raw in ws:
                 try:
                     env = parse_request(raw)
@@ -438,6 +465,7 @@ def main(argv: list[str] | None = None) -> None:
         port=port,
         status_hz=float(raw_cfg.get('status_hz', 4.0)),
         map_interval_s=float(raw_cfg.get('map_interval_s', 3.0)),
+        diagnostics_hz=float(raw_cfg.get('diagnostics_hz', 0.5)),
         apk_path=apk_path,
     )
 

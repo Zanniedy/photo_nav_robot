@@ -1,4 +1,5 @@
 #include <chrono>
+#include <deque>
 #include <memory>
 
 #include <geometry_msgs/msg/transform_stamped.hpp>
@@ -33,7 +34,9 @@ class ZhaoLioNode : public rclcpp::Node {
       : Node("zhao_lio", opt), cfg_(load_config(*this)), saver_(cfg_.map_save_dir) {
     lio_ = std::make_unique<zhao_lio::ZhaoLio>(cfg_.params);
     const BackendNodeConfig bcfg = load_backend_config(*this);
-    if (bcfg.enabled) backend_ = std::make_unique<BackendRunner>(*this, bcfg, cfg_.odom_frame);
+    if (bcfg.enabled) {
+      backend_ = std::make_unique<BackendRunner>(*this, bcfg, cfg_.odom_frame, cfg_.publish_imu_rate_odom);
+    }
     if (!cfg_.traj_path.empty()) tum_.open(cfg_.traj_path);
     if (!cfg_.timing_csv.empty()) csv_.open(cfg_.timing_csv);
 
@@ -59,8 +62,27 @@ class ZhaoLioNode : public rclcpp::Node {
     tf_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
     path_.header.frame_id = cfg_.odom_frame;
 
-    sub_imu_ = create_subscription<sensor_msgs::msg::Imu>(cfg_.imu_topic, rclcpp::SensorDataQoS(),
-        [this](const sensor_msgs::msg::Imu& m) { sync_.push_imu(imu_from_msg(m, cfg_.acc_scale)); spin_measures(); });
+    auto imu_qos = rclcpp::SensorDataQoS();
+    imu_qos.keep_last(200);
+    sub_imu_ = create_subscription<sensor_msgs::msg::Imu>(cfg_.imu_topic, imu_qos,
+        [this](const sensor_msgs::msg::Imu& m) {
+          const zhao_lio::ImuSample imu = imu_from_msg(m, cfg_.acc_scale);
+          if (cfg_.publish_imu_rate_odom) {
+            imu_history_.push_back(imu);
+            while (imu_history_.size() > 1000) imu_history_.pop_front();
+          }
+          sync_.push_imu(imu);
+          spin_measures();
+          if (cfg_.publish_imu_rate_odom && has_imu_anchor_) {
+            if (imu.time > imu_pred_time_) step_imu_pred(imu);
+            if (imu_pred_time_ > last_pub_odom_time_) {
+              last_pub_odom_time_ = imu_pred_time_;
+              publish_odom(imu_pred_time_, imu_pred_);
+              if (cfg_.publish_tf) publish_tf(imu_pred_time_, imu_pred_);
+              if (backend_) backend_->publish_imu_pose(imu_pred_time_, imu_pred_);
+            }
+          }
+        });
 
     if (cfg_.lidar_type == "pointcloud2") {
       sub_pc2_ = create_subscription<sensor_msgs::msg::PointCloud2>(cfg_.lidar_topic, rclcpp::SensorDataQoS(),
@@ -93,8 +115,13 @@ class ZhaoLioNode : public rclcpp::Node {
       if (backend_ && backend_->consume_reset()) {
         RCLCPP_WARN(get_logger(), "back end requested a front-end restart");
         lio_->reset();
+        has_imu_anchor_ = false;
+        imu_history_.clear();
       }
       if (!lio_->process(m, res_)) continue;
+      if (cfg_.publish_imu_rate_odom) {
+        reanchor_imu_pred(res_.time, res_.state);
+      }
       tum_.write(res_.time, res_.state);
       csv_.write(res_);
       if (backend_) backend_->push(res_, lio_->session());
@@ -144,29 +171,70 @@ class ZhaoLioNode : public rclcpp::Node {
     pub_map_->publish(cloud);
   }
 
-  void publish(const zhao_lio::ScanResult& r) {
-    for (const auto& ts : r.state_trace) publish_odom(ts.first, ts.second);  // only when publish_pointwise_odom
-    publish_odom(r.time, r.state);
-    const rclcpp::Time stamp(static_cast<int64_t>(r.time * 1e9));
+  void step_imu_pred(const zhao_lio::ImuSample& imu) {
+    // 若超过 0.25s 未收到雷达锚定帧，停止开环 IMU 二次积分，防止断流期间位姿起飞
+    if (imu.time - imu_anchor_time_ > 0.25) {
+      imu_pred_time_ = imu.time;
+      return;
+    }
+    const double dt = imu.time - imu_pred_time_;
+    if (dt > 0.0 && dt < 0.2) {
+      imu_pred_.pos += imu_pred_.vel * dt;
+      imu_pred_.rot = imu_pred_.rot * zhao_lio::so3_exp(imu_pred_.omg * dt);
+      imu_pred_.vel += (imu_pred_.rot * imu_pred_.acc + imu_pred_.grav) * dt;
+    }
+    imu_pred_.omg = imu.gyro - imu_pred_.bg;
+    imu_pred_.acc = imu.acc - imu_pred_.ba;
+    imu_pred_time_ = imu.time;
+  }
 
+  void reanchor_imu_pred(double anchor_time, const zhao_lio::State30& anchor_state) {
+    imu_pred_ = anchor_state;
+    imu_anchor_time_ = anchor_time;
+    imu_pred_time_ = anchor_time;
+    has_imu_anchor_ = true;
+    while (!imu_history_.empty() && imu_history_.front().time <= anchor_time) {
+      imu_history_.pop_front();
+    }
+    for (const auto& sample : imu_history_) {
+      if (sample.time > imu_pred_time_) step_imu_pred(sample);
+    }
+  }
+
+  void publish_tf(double t, const zhao_lio::State30& s) {
     geometry_msgs::msg::TransformStamped tf;
-    tf.header.stamp = stamp;
+    tf.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9));
     tf.header.frame_id = cfg_.odom_frame;
     tf.child_frame_id = cfg_.body_frame;
-    tf.transform.translation.x = r.state.pos.x(); tf.transform.translation.y = r.state.pos.y(); tf.transform.translation.z = r.state.pos.z();
-    const Eigen::Quaterniond q(r.state.rot);
-    tf.transform.rotation.x = q.x(); tf.transform.rotation.y = q.y(); tf.transform.rotation.z = q.z(); tf.transform.rotation.w = q.w();
-    if (cfg_.publish_tf) tf_->sendTransform(tf);
+    tf.transform.translation.x = s.pos.x();
+    tf.transform.translation.y = s.pos.y();
+    tf.transform.translation.z = s.pos.z();
+    const Eigen::Quaterniond q(s.rot);
+    tf.transform.rotation.x = q.x();
+    tf.transform.rotation.y = q.y();
+    tf.transform.rotation.z = q.z();
+    tf.transform.rotation.w = q.w();
+    tf_->sendTransform(tf);
+  }
+
+  void publish(const zhao_lio::ScanResult& r) {
+    for (const auto& ts : r.state_trace) publish_odom(ts.first, ts.second);  // only when publish_pointwise_odom
+    if (!cfg_.publish_imu_rate_odom) {
+      publish_odom(r.time, r.state);
+      if (cfg_.publish_tf) publish_tf(r.time, r.state);
+    }
+    const rclcpp::Time stamp(static_cast<int64_t>(r.time * 1e9));
 
     geometry_msgs::msg::PoseStamped ps;
-    ps.header = tf.header;
+    ps.header.stamp = stamp;
+    ps.header.frame_id = cfg_.odom_frame;
     fill_pose(r.state, ps.pose);
     path_.header.stamp = stamp;
     path_.poses.push_back(ps);
     pub_path_->publish(path_);
 
     sensor_msgs::msg::PointCloud2 cloud;
-    cloud.header = tf.header;
+    cloud.header = ps.header;
     fill_cloud(r.points_world, cloud);
     pub_cloud_->publish(cloud);
   }
@@ -180,6 +248,12 @@ class ZhaoLioNode : public rclcpp::Node {
   zhao_lio::TimingCsv csv_;
   nav_msgs::msg::Path path_;
   int frames_ = 0;
+  bool has_imu_anchor_ = false;
+  double imu_anchor_time_ = 0.0;
+  double imu_pred_time_ = 0.0;
+  double last_pub_odom_time_ = -1.0;
+  zhao_lio::State30 imu_pred_;
+  std::deque<zhao_lio::ImuSample> imu_history_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_odom_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_path_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_cloud_, pub_map_;

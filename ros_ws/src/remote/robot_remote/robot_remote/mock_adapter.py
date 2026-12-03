@@ -285,3 +285,80 @@ class MockAdapter:
 
     def publish_led_eyes(self) -> None:
         return None
+
+    def get_plan_paths(self) -> tuple[int, list[list[float]], list[list[float]]]:
+        with self._lock:
+            if self._goal is None:
+                return self._goal_seq, [], []
+            _, gx, gy, _, _ = self._goal
+            pts = [
+                [round(self._x, 3), round(self._y, 3)],
+                [round(0.5 * (self._x + gx), 3), round(0.5 * (self._y + gy), 3)],
+                [round(gx, 3), round(gy, 3)],
+            ]
+            return self._goal_seq, pts, pts
+
+    def clear_plan_paths(self) -> None:
+        return None
+
+    def get_diagnostics(self, active_group: str | None = None, estopped: bool = False) -> list[dict[str, Any]]:
+        nav_active = active_group == 'navigation'
+        nav_ready = self.is_nav_ready()
+        return [
+            {
+                'id': 'lidar',
+                'name': 'MID-70 雷达',
+                'status': 'ok',
+                'hz': 10.0,
+                'detail': '10.0 Hz · 模拟激光在线',
+            },
+            {
+                'id': 'chassis_imu',
+                'name': '底盘串口 / IMU',
+                'status': 'warn' if estopped else 'ok',
+                'hz': 200.0,
+                'detail': '急停锁死' if estopped else '200 Hz · 模拟底盘在线',
+            },
+            {
+                'id': 'localization',
+                'name': '3D 定位 (LIO)',
+                'status': ('ok' if nav_ready else 'warn') if nav_active else ('ok' if active_group == 'mapping' else 'idle'),
+                'hz': None,
+                'detail': ('已锁定 (MOCK)' if nav_ready else '重定位中...') if nav_active else ('实时建图中' if active_group == 'mapping' else '待机'),
+            },
+            {
+                'id': 'safety_gate',
+                'name': '定位安全闸门',
+                'status': ('ok' if nav_ready else 'warn') if nav_active else 'idle',
+                'hz': None,
+                'detail': ('已放行' if nav_ready else '拦截保护中') if nav_active else '待机',
+            },
+            {
+                'id': 'planner_mpc',
+                'name': '规控 (MINCO+MPC)',
+                'status': 'ok' if nav_active else 'idle',
+                'hz': None,
+                'detail': '在线 (6盘偏心包络)' if nav_active else '待机',
+            },
+            {
+                'id': 'camera_person',
+                'name': '相机 / 行人识别',
+                'status': 'ok' if nav_active else 'idle',
+                'hz': None,
+                'detail': '模拟在线' if nav_active else '待机',
+            },
+            {
+                'id': 'led_display',
+                'name': 'LED 表情屏',
+                'status': 'ok',
+                'hz': None,
+                'detail': '模拟在线',
+            },
+            {
+                'id': 'system',
+                'name': '板端系统负载',
+                'status': 'ok',
+                'hz': None,
+                'detail': '负载 0.50 · 内存 30%',
+            },
+        ]

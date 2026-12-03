@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/protocol.dart';
 import '../services/ota_updater.dart';
 import '../state/robot_controller.dart';
+import 'widgets/diagnostics_dialog.dart';
 import 'widgets/map_canvas.dart';
 import 'widgets/mapping_panel.dart';
 import 'widgets/navigation_panel.dart';
@@ -84,6 +85,16 @@ class _HomeScreenState extends State<HomeScreen> {
       _initialPoseMode = false;
     });
     await widget.controller.setInitialPose(wx, wy, yaw);
+  }
+
+  Future<void> _showDiagnosticsDialog() async {
+    if (widget.controller.connected && widget.controller.diagnostics == null) {
+      widget.controller.refreshDiagnostics();
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (_) => DiagnosticsDialog(controller: widget.controller),
+    );
   }
 
   Future<void> _showConnectDialog() async {
@@ -802,6 +813,56 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             if (ctrl.connected)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 7),
+                child: Builder(
+                  builder: (_) {
+                    final diag = ctrl.diagnostics;
+                    final overall = diag?.overall ?? 'ok';
+                    final dotColor = DiagnosticsDialog.statusColor(overall);
+                    final hasErr = overall == 'error';
+                    final label = hasErr
+                        ? '自检(${diag?.errorCount ?? 1})'
+                        : (overall == 'warn' ? '自检' : '自检');
+                    return OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(0, 30),
+                        backgroundColor: hasErr
+                            ? Colors.red.withValues(alpha: 0.22)
+                            : Colors.transparent,
+                        side: BorderSide(
+                          color: hasErr
+                              ? Colors.redAccent
+                              : (overall == 'warn'
+                                  ? Colors.amberAccent.withValues(alpha: 0.7)
+                                  : Colors.white24),
+                          width: hasErr ? 1.3 : 1.0,
+                        ),
+                      ),
+                      onPressed: _showDiagnosticsDialog,
+                      icon: Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: dotColor,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      label: Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: hasErr ? Colors.redAccent.shade100 : Colors.white,
+                          fontWeight: hasErr ? FontWeight.bold : FontWeight.w500,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            if (ctrl.connected)
               IconButton(
                 visualDensity: VisualDensity.compact,
                 tooltip: '从车端同步最新地图、点位与巡逻路线',
@@ -874,6 +935,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 mapData: ctrl.mapData,
                 mapImage: ctrl.mapImage,
                 robotPose: st.pose,
+                planPaths: ctrl.planPaths,
                 activeTargetId: st.task?.targetPointId,
                 initialPoseMode: _initialPoseMode,
                 markPointMode: _markPointMode,

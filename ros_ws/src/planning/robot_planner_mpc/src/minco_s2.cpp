@@ -319,20 +319,64 @@ double MincoS2Optimizer::evaluateObjectiveAndGrad(const GridEsdfMap& map,
       Eigen::Vector2d dphi_dv = Eigen::Vector2d::Zero();
       Eigen::Vector2d dphi_da = Eigen::Vector2d::Zero();
 
-      // (a) ESDF 实时避障惩罚（无量纲归一化，保证低速地面车量级稳定）
-      if (cfg_.w_obs > 0.0 && map.hasLocalEsdf() && cfg_.safe_dist > 1e-4) {
-        double dist = 0.0;
-        Eigen::Vector2d dgrad = Eigen::Vector2d::Zero();
-        map.queryDistanceAndGrad(pos.x(), pos.y(), dist, dgrad);
-        const double viol = (cfg_.safe_dist - dist) / cfg_.safe_dist;
-        if (viol > 0.0) {
-          phi += cfg_.w_obs * viol * viol * viol;
-          dphi_dp += (-3.0 * cfg_.w_obs * viol * viol / cfg_.safe_dist) * dgrad;
+      // (a) ESDF 实时避障惩罚（支持偏心多圆盘 SE(2) 精确伴随梯度 + 局部窗外静态软先验）
+      const double v_sq = vel.squaredNorm();
+      if (cfg_.w_obs > 0.0) {
+        if (cfg_.use_custom_footprint && !cfg_.footprint.disks().empty()) {
+          const auto& disks = cfg_.footprint.disks();
+          const double eps_h = std::max(1e-3, cfg_.heading_eps);
+          const double s_sq = v_sq + eps_h * eps_h;
+          const double s = std::sqrt(s_sq);
+          const double inv_s = 1.0 / s;
+          const double inv_s3 = inv_s / s_sq;
+          const Eigen::Vector2d ex = vel * inv_s;      // 近似车头单位向量 (cos yaw, sin yaw)
+          const Eigen::Vector2d ey(-ex.y(), ex.x());   // 近似车左单位向量 (-sin yaw, cos yaw)
+          const double disk_w = cfg_.w_obs / std::sqrt(static_cast<double>(disks.size()));
+
+          for (const auto& d : disks) {
+            const Eigen::Vector2d pk = pos + d.x * ex + d.y * ey;
+            const double d_safe = d.radius + cfg_.safe_margin;
+            if (d_safe <= 1e-4) continue;
+
+            double dist = 0.0;
+            Eigen::Vector2d dgrad = Eigen::Vector2d::Zero();
+            double w_use = 0.0;
+            if (map.hasLocalEsdf() && map.isInLocalEsdf(pk.x(), pk.y())) {
+              map.queryDistanceAndGrad(pk.x(), pk.y(), dist, dgrad);
+              w_use = disk_w;
+            } else if (cfg_.static_obs_weight_scale > 0.0 && map.hasStaticEsdf() &&
+                       map.isInStaticMap(pk.x(), pk.y())) {
+              map.queryStaticDistanceAndGrad(pk.x(), pk.y(), dist, dgrad);
+              w_use = disk_w * cfg_.static_obs_weight_scale;
+            } else {
+              continue;
+            }
+
+            const double viol = (d_safe - dist) / d_safe;
+            if (viol > 0.0) {
+              phi += w_use * viol * viol * viol;
+              const Eigen::Vector2d gk = (-3.0 * w_use * viol * viol / d_safe) * dgrad;
+              dphi_dp += gk;
+              // 链式法则回传至速度 vel（使轨迹切线自动转开，防 30cm 车尾扫障）
+              const Eigen::Vector2d u(d.x * gk.x() + d.y * gk.y(),
+                                      -d.y * gk.x() + d.x * gk.y());
+              const double uv = u.dot(vel);
+              dphi_dv += u * inv_s - vel * (uv * inv_s3);
+            }
+          }
+        } else if (map.hasLocalEsdf() && cfg_.safe_dist > 1e-4) {
+          double dist = 0.0;
+          Eigen::Vector2d dgrad = Eigen::Vector2d::Zero();
+          map.queryDistanceAndGrad(pos.x(), pos.y(), dist, dgrad);
+          const double viol = (cfg_.safe_dist - dist) / cfg_.safe_dist;
+          if (viol > 0.0) {
+            phi += cfg_.w_obs * viol * viol * viol;
+            dphi_dp += (-3.0 * cfg_.w_obs * viol * viol / cfg_.safe_dist) * dgrad;
+          }
         }
       }
 
       // (b) 线速度上限惩罚（无量纲归一化 (v^2 - v_max^2) / v_max^2）
-      const double v_sq = vel.squaredNorm();
       if (cfg_.w_vel > 0.0 && v_sq > v_max_sq && v_max_sq > 1e-8) {
         const double viol = (v_sq - v_max_sq) / v_max_sq;
         phi += cfg_.w_vel * viol * viol * viol;

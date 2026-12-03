@@ -10,6 +10,7 @@ class MapCanvas extends StatefulWidget {
   final MapFrameData? mapData;
   final ui.Image? mapImage;
   final Pose2D? robotPose;
+  final PlanPathsData? planPaths;
   final String? activeTargetId;
   final bool initialPoseMode;
   final bool markPointMode;
@@ -27,6 +28,7 @@ class MapCanvas extends StatefulWidget {
     required this.mapData,
     required this.mapImage,
     required this.robotPose,
+    this.planPaths,
     this.activeTargetId,
     this.initialPoseMode = false,
     this.markPointMode = false,
@@ -267,6 +269,7 @@ class _MapCanvasState extends State<MapCanvas> {
                   map: widget.mapData,
                   image: widget.mapImage,
                   robotPose: pose,
+                  planPaths: widget.planPaths,
                   activeTargetId: widget.activeTargetId,
                   pendingInitialPose: widget.pendingInitialPose,
                   dragInitStartScreen: _dragInitStartScreen,
@@ -501,6 +504,7 @@ class _WorldFollowPainter extends CustomPainter {
   final MapFrameData? map;
   final ui.Image? image;
   final Pose2D robotPose;
+  final PlanPathsData? planPaths;
   final String? activeTargetId;
   final Pose2D? pendingInitialPose;
   final Offset? dragInitStartScreen;
@@ -511,6 +515,7 @@ class _WorldFollowPainter extends CustomPainter {
     required this.map,
     required this.image,
     required this.robotPose,
+    this.planPaths,
     required this.activeTargetId,
     this.pendingInitialPose,
     this.dragInitStartScreen,
@@ -666,9 +671,89 @@ class _WorldFollowPainter extends CustomPainter {
       }
     }
 
-    // 3. 绘制默认居中的 Max_robot 机器人图标与朝向光锥
+    // 2.5 绘制实时转发的全局姿态路径（琥珀虚线）与局部 MINCO 平滑轨迹（荧光绿实线）
+    final pp = planPaths;
+    if (pp != null) {
+      if (pp.globalPath.length >= 2) {
+        final gpPaint = Paint()
+          ..color = const Color(0xDDFFB300)
+          ..strokeWidth = 2.4
+          ..strokeCap = StrokeCap.round
+          ..style = PaintingStyle.stroke;
+        for (int i = 0; i < pp.globalPath.length - 1; ++i) {
+          final a = viewport.worldToScreen(pp.globalPath[i].x, pp.globalPath[i].y, size);
+          final b = viewport.worldToScreen(pp.globalPath[i + 1].x, pp.globalPath[i + 1].y, size);
+          final seg = b - a;
+          final len = seg.distance;
+          if (len < 1e-3) continue;
+          const dashLen = 8.0;
+          const gapLen = 5.0;
+          double d = 0.0;
+          final dir = seg / len;
+          while (d < len) {
+            final end = math.min(len, d + dashLen);
+            canvas.drawLine(a + dir * d, a + dir * end, gpPaint);
+            d += dashLen + gapLen;
+          }
+        }
+      }
+      if (pp.localPath.length >= 2) {
+        final lp = Path();
+        for (int i = 0; i < pp.localPath.length; ++i) {
+          final c = viewport.worldToScreen(pp.localPath[i].x, pp.localPath[i].y, size);
+          if (i == 0) {
+            lp.moveTo(c.dx, c.dy);
+          } else {
+            lp.lineTo(c.dx, c.dy);
+          }
+        }
+        canvas.drawPath(
+          lp,
+          Paint()
+            ..color = const Color(0x5500E676)
+            ..strokeWidth = 6.5
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round
+            ..style = PaintingStyle.stroke,
+        );
+        canvas.drawPath(
+          lp,
+          Paint()
+            ..color = const Color(0xFF00E676)
+            ..strokeWidth = 3.0
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round
+            ..style = PaintingStyle.stroke,
+        );
+      }
+    }
+
+    // 3. 绘制默认居中的 Max_robot 机器人图标、真实偏心车身外框(60×40cm, 前+10cm/后-30cm)与朝向光锥
     final rc = viewport.worldToScreen(robotPose.x, robotPose.y, size);
     final angle = -robotPose.yaw; // 屏幕 Y 向下
+
+    // 真实尺寸偏心矩形车身框（便于直观确认不擦边）
+    final double cYaw = math.cos(robotPose.yaw);
+    final double sYaw = math.sin(robotPose.yaw);
+    Offset bodyCorner(double bx, double by) {
+      final wx = robotPose.x + cYaw * bx - sYaw * by;
+      final wy = robotPose.y + sYaw * bx + cYaw * by;
+      return viewport.worldToScreen(wx, wy, size);
+    }
+    final bodyPath = Path()
+      ..moveTo(bodyCorner(0.10, 0.30).dx, bodyCorner(0.10, 0.30).dy)
+      ..lineTo(bodyCorner(0.10, -0.30).dx, bodyCorner(0.10, -0.30).dy)
+      ..lineTo(bodyCorner(-0.30, -0.30).dx, bodyCorner(-0.30, -0.30).dy)
+      ..lineTo(bodyCorner(-0.30, 0.30).dx, bodyCorner(-0.30, 0.30).dy)
+      ..close();
+    canvas.drawPath(bodyPath, Paint()..color = const Color(0x2600E5FF));
+    canvas.drawPath(
+      bodyPath,
+      Paint()
+        ..color = const Color(0xCC00E5FF)
+        ..strokeWidth = 1.6
+        ..style = PaintingStyle.stroke,
+    );
 
     // 前向激光视场扇形光晕
     final conePath = Path()

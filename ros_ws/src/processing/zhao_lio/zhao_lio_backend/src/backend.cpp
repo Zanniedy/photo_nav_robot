@@ -324,15 +324,50 @@ void Backend::set_initial_pose(const Pose& T_map_odom) {
   T_map_odom_ = normalized(T_map_odom);
   p_.initial_pose = T_map_odom_;
   p_.has_initial_pose = true;
+  has_manual_body_pose_ = false;
   state_ = State::kInitializing;
   conflicts_ = 0;
   reloc_failures_ = 0;
   waiting_reset_ = false;
   ever_trusted_ = false;
+  has_anchored_z_ = false;
   first_kf_pending_ = true;
   manual_pose_pending_ = true;
   auto_reloc_streak_ = 0;
+  recent_.clear();
+  graph_.clear();
+  last_time_ = -1.0;
   log("[重定位] 已接收外部初始位姿种子 (/initialpose 或 Home 点)，正在结合实时三维点云进行精配准校验...");
+}
+
+void Backend::set_initial_body_pose(const Pose& T_map_body) {
+  manual_T_map_body_ = normalized(T_map_body);
+  has_manual_body_pose_ = true;
+  p_.has_initial_pose = true;
+  const bool need_frontend_reset =
+      session_ >= 0 && !waiting_reset_ &&
+      (ever_trusted_ || state_ != State::kInitializing ||
+       last_T_odom_body_.translation().norm() > 0.3 || rot_angle(last_T_odom_body_) > 0.2);
+  state_ = State::kInitializing;
+  conflicts_ = 0;
+  reloc_failures_ = 0;
+  ever_trusted_ = false;
+  has_anchored_z_ = false;
+  first_kf_pending_ = true;
+  manual_pose_pending_ = true;
+  auto_reloc_streak_ = 0;
+  recent_.clear();
+  graph_.clear();
+  last_time_ = -1.0;
+  if (need_frontend_reset) {
+    waiting_reset_ = true;
+    ++stats_.frontend_resets;
+    if (reset_cb_) reset_cb_();
+    log("[重定位] 已接收人工初始位姿，已先重置前端里程计清空漂移状态，等待新点云精配准校验...");
+  } else {
+    waiting_reset_ = false;
+    log("[重定位] 已接收人工/Home初始位姿 (map系)，等待实时点云精配准校验...");
+  }
 }
 
 void Backend::log(const std::string& msg) const {
@@ -365,12 +400,35 @@ BackendOutput Backend::push(double time, const Pose& T_odom_body, const std::vec
   }
 
   if (!waiting_reset_ && last_time_ > 0 && time > last_time_) {
-    const double v = (T_odom_body.translation() - last_T_odom_body_.translation()).norm() / (time - last_time_);
+    const double dt = time - last_time_;
+    const double v = (T_odom_body.translation() - last_T_odom_body_.translation()).norm() / dt;
     if (v > p_.max_speed) {
-      set_state(State::kLost, fmt("前端里程计速度异常 (%.1f m/s)，判定发散并触发重置", v));
+      set_state(State::kLost, fmt("前端里程计速度异常 (%.1f m/s > %.1f m/s)，判定发散并触发重置", v, p_.max_speed));
+      graph_.clear();
       waiting_reset_ = true;
       ++stats_.frontend_resets;
       if (reset_cb_) reset_cb_();
+    } else if (p_.mode == Mode::kLocalization && (state_ == State::kNormal || state_ == State::kObsDegraded)) {
+      const Pose T_cur_map = T_map_odom_ * T_odom_body;
+      const double vz = (dt > 0.01 && dt < 1.0)
+                            ? std::abs(T_cur_map.translation().z() - last_T_map_body_.translation().z()) / dt
+                            : 0.0;
+      const double dz_anchor = has_anchored_z_ ? std::abs(T_cur_map.translation().z() - anchored_z_) : 0.0;
+      const Eigen::Vector3d up_body =
+          up_odom.norm() > 1e-6 ? Eigen::Vector3d(T_odom_body.linear().transpose() * up_odom.normalized())
+                                : Eigen::Vector3d::UnitZ();
+      const double up_map_z = (T_cur_map.linear() * up_body).z();
+      constexpr double kMaxTrackTiltCos = 0.906307787;  // cos(25 deg)
+      if (vz > 1.5 || dz_anchor > 0.75 || up_map_z < kMaxTrackTiltCos) {
+        const double tilt_deg = std::acos(std::clamp(up_map_z, -1.0, 1.0)) * 180.0 / M_PI;
+        set_state(State::kLost,
+                  fmt("检测到定位异常起飞 (|vz|=%.2fm/s, |dz|=%.2fm, 倾角=%.1f°)，立即拦截并重置前端",
+                      vz, dz_anchor, tilt_deg));
+        graph_.clear();
+        waiting_reset_ = true;
+        ++stats_.frontend_resets;
+        if (reset_cb_) reset_cb_();
+      }
     }
   }
   last_time_ = time;
@@ -572,9 +630,12 @@ void Backend::anchor_at(Keyframe& kf, const Pose& T_map_body, const SqrtInfo& L)
   graph_.add_prior(kf.id, T_map_body, L);
   kf.T_map = T_map_body;
   T_map_odom_ = normalized(T_map_body * kf.T_odom.inverse());
+  anchored_z_ = T_map_body.translation().z();
+  has_anchored_z_ = true;
   conflicts_ = 0;
   reloc_failures_ = 0;
   manual_pose_pending_ = false;
+  has_manual_body_pose_ = false;
   auto_reloc_streak_ = 0;
 }
 
@@ -584,12 +645,33 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
   const bool local_manual_seed = use_prediction && manual_pose_pending_;
   double best_sc_dist = 1.0;
 
+  // 计算先验地图关键帧的高程包络，用于拦截三维配准误把地板配到天花板/墙面的“飞天解”
+  double map_z_min = -1e9, map_z_max = 1e9;
+  if (!map_kf_poses_.empty()) {
+    map_z_min = 1e9;
+    map_z_max = -1e9;
+    for (const auto& mp : map_kf_poses_) {
+      map_z_min = std::min(map_z_min, mp.translation().z());
+      map_z_max = std::max(map_z_max, mp.translation().z());
+    }
+  }
+
+  Pose manual_base = Pose::Identity();
   if (local_manual_seed) {
-    // 人工 /initialpose 或地图 Home 点已给出明确朝向，仅在 +-45° 局部搜索精化
-    const Pose base = T_map_odom_ * kf.T_odom;
-    for (double deg : {0.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0}) {
-      Pose T = base;
-      T.linear() = rot_z(deg * M_PI / 180.0) * base.linear();
+    // 人工 /initialpose 或地图 Home 点：统一按当前重力做水平对齐，避免前端瞬时倾角污染初值
+    if (has_manual_body_pose_) {
+      manual_base = Pose::Identity();
+      manual_base.translation() = manual_T_map_body_.translation();
+      manual_base.linear() = rot_z(yaw_of(manual_T_map_body_.linear())) * leveling(kf.up_body);
+    } else {
+      const Pose raw = T_map_odom_ * kf.T_odom;
+      manual_base = Pose::Identity();
+      manual_base.translation() = raw.translation();
+      manual_base.linear() = rot_z(yaw_of(raw.linear())) * leveling(kf.up_body);
+    }
+    for (double deg : {0.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0, 60.0, -60.0}) {
+      Pose T = manual_base;
+      T.linear() = rot_z(deg * M_PI / 180.0) * manual_base.linear();
       inits.push_back(T);
     }
   } else {
@@ -626,14 +708,29 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
   auto score_of = [](const RegistrationResult& r) {
     return 0.5 * r.inlier_ratio + 0.5 * r.map_overlap_ratio;
   };
+  constexpr double kMaxRelocTiltCos = 0.951056516;  // cos(18 deg)
+  auto pose_physically_valid = [&](const Pose& T) -> bool {
+    // 地面底盘绝不可能倾斜超过 18° 或高程飞离楼层平面
+    const double up_z = (T.linear() * kf.up_body).z();
+    if (up_z < kMaxRelocTiltCos) return false;
+    if (local_manual_seed) {
+      const double dxy = (T.translation() - manual_base.translation()).head<2>().norm();
+      const double dz = std::abs(T.translation().z() - manual_base.translation().z());
+      if (dxy > 1.8 || dz > 0.65) return false;
+    } else if (!map_kf_poses_.empty()) {
+      const double z = T.translation().z();
+      if (z < map_z_min - 0.8 || z > map_z_max + 0.8) return false;
+    }
+    return true;
+  };
 
-  const double rmse_limit = local_manual_seed ? p_.max_rmse : p_.reloc_max_rmse;
+  const double rmse_limit = local_manual_seed ? std::min(p_.max_rmse, 0.095) : p_.reloc_max_rmse;
   RegistrationResult best, second;
   RegistrationResult raw_best;
   for (const Pose& init : inits) {
     const RegistrationResult r = register_scan(*prior_map_, src, init, p_.reg, true);
     if (r.converged && score_of(r) > score_of(raw_best)) raw_best = r;
-    if (!r.converged || r.rank < 6 || r.rmse > rmse_limit) continue;
+    if (!r.converged || r.rank < 6 || r.rmse > rmse_limit || !pose_physically_valid(r.T)) continue;
     if (score_of(r) > score_of(best)) {
       const bool same = (r.T.translation() - best.T.translation()).norm() < 1.0 &&
                         rot_angle(best.T.inverse() * r.T) < 0.2;
@@ -646,37 +743,38 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
     }
   }
 
-  const double min_inliers = local_manual_seed ? p_.min_inlier_ratio : p_.reloc_min_inlier_ratio;
+  const double min_inliers = local_manual_seed ? std::max(p_.min_inlier_ratio, 0.32) : p_.reloc_min_inlier_ratio;
   const double min_overlap = local_manual_seed ? p_.manual_min_map_overlap : p_.reloc_min_map_overlap;
-  const double min_wall_ratio = local_manual_seed ? std::min(0.08, p_.reloc_min_wall_inlier_ratio)
+  const double min_wall_ratio = local_manual_seed ? std::min(0.10, p_.reloc_min_wall_inlier_ratio)
                                                   : p_.reloc_min_wall_inlier_ratio;
-  const int min_wall_pts = local_manual_seed ? std::min(35, p_.reloc_min_wall_inliers) : p_.reloc_min_wall_inliers;
+  const int min_wall_pts = local_manual_seed ? std::min(45, p_.reloc_min_wall_inliers) : p_.reloc_min_wall_inliers;
 
-  const bool seed_dist_ok =
-      !local_manual_seed ||
-      (best.T.translation() - (T_map_odom_ * kf.T_odom).translation()).head<2>().norm() <= 2.5;
-
-  const bool quality_ok = best.converged && best.rank >= 6 && seed_dist_ok && best.inlier_ratio >= min_inliers &&
-                          best.map_overlap_ratio >= min_overlap && best.wall_inlier_ratio >= min_wall_ratio &&
-                          best.wall_inliers >= min_wall_pts && best.rmse <= rmse_limit;
+  const bool quality_ok = best.converged && best.rank >= 6 && pose_physically_valid(best.T) &&
+                          best.inlier_ratio >= min_inliers && best.map_overlap_ratio >= min_overlap &&
+                          best.wall_inlier_ratio >= min_wall_ratio && best.wall_inliers >= min_wall_pts &&
+                          best.rmse <= rmse_limit;
 
   if (!quality_ok) {
     const RegistrationResult& diag = best.converged ? best : raw_best;
+    const double diag_tilt =
+        diag.converged ? std::acos(std::clamp((diag.T.linear() * kf.up_body).z(), -1.0, 1.0)) * 180.0 / M_PI : 0.0;
     if (local_manual_seed) {
       manual_pose_pending_ = false;
+      has_manual_body_pose_ = false;
       p_.has_initial_pose = false;
-      log(fmt("[重定位] 关键帧 %d (人工/Home初值) 局部校验未达标（重合率=%.2f, 内点率=%.2f, 立面=%d点），"
-              "立即自动回退全局描述子检索...",
-              kf.id, diag.map_overlap_ratio, diag.inlier_ratio, diag.wall_inliers));
+      log(fmt("[重定位] 关键帧 %d (人工/Home初值) 局部校验未达标（重合率=%.2f, 内点率=%.2f, 立面=%d点, "
+              "RMSE=%.3fm, 倾角=%.1f°, 位置=(%.2f,%.2f,%.2f)），回退高门槛全局二次确认检索...",
+              kf.id, diag.map_overlap_ratio, diag.inlier_ratio, diag.wall_inliers, diag.rmse, diag_tilt,
+              diag.T.translation().x(), diag.T.translation().y(), diag.T.translation().z()));
       return relocalize(kf, false);
     }
     auto_reloc_streak_ = 0;
     log(fmt("[重定位] 关键帧 %d (%s) 三维几何校验未通过（共评估 %zu 个候选）："
             "地图重合率=%.2f(需>=%.2f), 总内点率=%.2f(需>=%.2f), 立面内点=%.2f/%d点(需>=%.2f/%d点), "
-            "RMSE=%.3fm(需<=%.3fm), 可观自由度=%d/6, 最佳候选=(%.2f, %.2f, %.2f) 航向=%.1f°",
+            "RMSE=%.3fm(需<=%.3fm), 倾角=%.1f°, 可观自由度=%d/6, 最佳候选=(%.2f, %.2f, %.2f) 航向=%.1f°",
             kf.id, "自动全局", inits.size(), diag.map_overlap_ratio, min_overlap,
             diag.inlier_ratio, min_inliers, diag.wall_inlier_ratio, diag.wall_inliers, min_wall_ratio, min_wall_pts,
-            diag.rmse, rmse_limit, diag.rank, diag.T.translation().x(), diag.T.translation().y(),
+            diag.rmse, rmse_limit, diag_tilt, diag.rank, diag.T.translation().x(), diag.T.translation().y(),
             diag.T.translation().z(), yaw_of(diag.T.linear()) * 180.0 / M_PI));
     return false;
   }
@@ -690,8 +788,8 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
     return false;
   }
 
-  // 自动全局重定位（无人工初值且尚未建立可信跟踪）：强制要求多关键帧时间一致性确认
-  const int required_confirm = (!local_manual_seed && !ever_trusted_) ? std::max(1, p_.reloc_confirm_keyframes) : 1;
+  // 自动全局重定位（含失锁/可疑恢复）：一律强制多关键帧时间一致性确认，杜绝单帧误匹配跳变
+  const int required_confirm = !local_manual_seed ? std::max(1, p_.reloc_confirm_keyframes) : 1;
   if (required_confirm > 1) {
     const Pose cand_T_map_odom = normalized(best.T * kf.T_odom.inverse());
     if (auto_reloc_streak_ > 0) {
@@ -737,7 +835,9 @@ void Backend::handle_localization(Keyframe& kf, bool new_session) {
   }
   if (state_ == State::kInitializing || state_ == State::kLost) {
     const bool use_pred = state_ == State::kLost ? ever_trusted_ : p_.has_initial_pose;
-    if (state_ == State::kInitializing && p_.has_initial_pose && manual_pose_pending_) T_map_odom_ = p_.initial_pose;
+    if (state_ == State::kInitializing && p_.has_initial_pose && manual_pose_pending_ && !has_manual_body_pose_) {
+      T_map_odom_ = p_.initial_pose;
+    }
     if (relocalize(kf, use_pred)) set_state(State::kNormal, "三维重定位校验通过");
     return;
   }
@@ -766,15 +866,29 @@ void Backend::handle_localization(Keyframe& kf, bool new_session) {
   const RegistrationResult r = register_scan(*prior_map_, registration_source(kf), kf.T_map, p_.reg, false);
   bool conflict = false;
   bool accepted_good_obs = false;
-  if (!r.converged || r.rank == 0 || r.inlier_ratio < p_.min_inlier_ratio || r.rmse > p_.max_rmse) {
+  const bool pose_jump_bad =
+      r.converged &&
+      ((r.T.translation() - kf.T_map.translation()).norm() > 1.5 ||
+       (r.T.linear() * kf.up_body).z() < 0.927183855);  // cos(22 deg)
+  if (!r.converged || r.rank < 3 || r.inlier_ratio < p_.min_inlier_ratio || r.rmse > p_.max_rmse ||
+      r.map_overlap_ratio < 0.45 || pose_jump_bad) {
     ++stats_.map_rejected_quality;
-    conflict = (r.inlier_ratio < 0.5 * p_.min_inlier_ratio || r.map_overlap_ratio < 0.45) && r.num_points > 500;
+    if (r.num_points > 200) {
+      conflict = true;
+      log(fmt("[定位跟踪] 关键帧 %d 地图匹配异常：conv=%d rank=%d 重合率=%.2f 内点率=%.2f RMSE=%.3fm jump=%d",
+              kf.id, r.converged ? 1 : 0, r.rank, r.map_overlap_ratio, r.inlier_ratio, r.rmse,
+              pose_jump_bad ? 1 : 0));
+    }
   } else {
     const Innovation inn = graph_.innovation_prior(kf.id, r.T, r.sqrt_info);
     if (inn.valid && inn.nis <= chi2_quantile(inn.dof, p_.nis_prob)) {
       graph_.add_prior(kf.id, r.T, r.sqrt_info, p_.huber);
       ++stats_.map_accepted;
       conflicts_ = 0;
+      if (r.rank >= 6) {
+        anchored_z_ = has_anchored_z_ ? (0.8 * anchored_z_ + 0.2 * r.T.translation().z()) : r.T.translation().z();
+        has_anchored_z_ = true;
+      }
       set_state(State::kNormal, "点云与地图匹配正常");
       accepted_good_obs = (r.rank >= 6 && r.inlier_ratio >= p_.map_update_min_inlier_ratio &&
                            r.rmse <= p_.map_update_max_rmse);

@@ -18,6 +18,7 @@ struct NodeConfig {
   double map_autosave_period = 30.0;  // s; <= 0 saves only on exit / service call
   double acc_scale = 1.0;  // raw IMU acc -> m/s^2
   bool publish_tf = true;
+  bool publish_imu_rate_odom = true;  // publish /zhao_lio/odom at full IMU rate (no 10Hz cap)
 };
 
 inline std::string expand_home(const std::string& path) {
@@ -79,6 +80,7 @@ inline NodeConfig load_config(rclcpp::Node& n) {
   p.extrinsic_R << R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8];
 
   p.record_pointwise_states = n.declare_parameter<bool>("publish_pointwise_odom", false);
+  c.publish_imu_rate_odom = n.declare_parameter<bool>("publish_imu_rate_odom", c.publish_imu_rate_odom);
   return c;
 }
 

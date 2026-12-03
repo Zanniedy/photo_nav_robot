@@ -110,6 +110,9 @@ class Backend {
 
   // Seed the current odometry frame with a trusted map-frame pose and retry localization.
   void set_initial_pose(const Pose& T_map_odom);
+  // Seed using the robot's current pose in map frame (T_map_body, e.g. from /initialpose),
+  // avoiding corruption from a drifted or reset odom frame.
+  void set_initial_body_pose(const Pose& T_map_body);
 
   // One odometry result: body pose in the odometry frame and the scan in the odometry frame.
   // `session` must change whenever the front end restarts its odometry frame. `up_odom` is the
@@ -173,6 +176,10 @@ class Backend {
   bool waiting_reset_ = false;
   bool first_kf_pending_ = false;  // a new session's first keyframe waits for kf_accum_frames scans
   bool manual_pose_pending_ = false;  // trusted /initialpose awaiting local registration check
+  bool has_manual_body_pose_ = false;
+  Pose manual_T_map_body_ = Pose::Identity();
+  double anchored_z_ = 0.0;
+  bool has_anchored_z_ = false;
   int auto_reloc_streak_ = 0;         // consecutive agreeing keyframes for auto global reloc
   Pose pending_auto_T_map_odom_ = Pose::Identity();
   std::unique_ptr<LocalMapUpdater> map_updater_;

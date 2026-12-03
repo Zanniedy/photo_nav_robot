@@ -91,6 +91,14 @@ def test_end_to_end_mobile_app_journey_over_websocket(tmp_path):
                 pat = await _send_cmd(ws, Cmd.START_PATROL, 'r9', {'route_id': rt['id']})
                 assert pat['ok'] is True
 
+                # 巡逻启动后，客户端应收到转发的规划路径帧
+                pf = await _recv_until(
+                    ws,
+                    lambda m: m.get('type') == 'path' and len(m.get('global', [])) >= 2,
+                    timeout=2.5,
+                )
+                assert len(pf['local']) >= 2
+
                 paused = await _send_cmd(ws, Cmd.PAUSE_PATROL, 'r10')
                 assert paused['ok'] is True
                 resumed = await _send_cmd(ws, Cmd.RESUME_PATROL, 'r11')
@@ -227,7 +235,64 @@ def test_ws_and_http_external_interaction_interface(tmp_path):
             st, done = await loop.run_in_executor(None, _http_flow)
             assert st['ok'] is True and st['data']['state'] == 'waiting_external'
             assert done['ok'] is True and done['data']['state'] == 'idle'
+
+            # 空闲待机期持续发 5001（不传 session_id）应返回 ok=True, alive=True 防脱机
+            async with ws_connect(f'ws://127.0.0.1:{port}') as ws2:
+                await _recv_until(ws2, lambda m: m.get('type') == 'status')
+                ack_idle_hb = await _send_cmd(ws2, Cmd.INTERACTION_HEARTBEAT, 'hb_idle', {})
+                assert ack_idle_hb['ok'] is True
+                assert ack_idle_hb['data']['alive'] is True
+                assert ack_idle_hb['data']['interaction_state'] == 'idle'
             assert disp.greeter.state == 'idle'
+        finally:
+            await server.stop()
+            adp.close()
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=8.0))
+
+
+def test_diagnostics_frame_push_and_query(tmp_path):
+    import urllib.request
+
+    async def _run():
+        store = MapStore(tmp_path, SliceConfig(resolution=0.1))
+        sup = MockSupervisor()
+        adp = MockAdapter(sup)
+        disp = Dispatcher(store, sup, adp, GatewayConfig(maps_root=str(tmp_path)))
+        server = GatewayServer(
+            disp,
+            host='127.0.0.1',
+            port=0,
+            status_hz=5.0,
+            diagnostics_hz=0.5,
+            map_interval_s=1.0,
+        )
+        await server.start()
+        try:
+            url = f'ws://127.0.0.1:{server.bound_port}'
+            async with ws_connect(url) as ws:
+                # 建连立即收到首帧 diagnostics
+                diag = await _recv_until(ws, lambda m: m.get('type') == 'diagnostics', timeout=2.0)
+                assert diag['overall'] == 'ok'
+                ids = {m['id'] for m in diag['modules']}
+                assert {'lidar', 'chassis_imu', 'localization', 'safety_gate', 'planner_mpc'} <= ids
+
+                # 主动拉取 Cmd.GET_DIAGNOSTICS (101)
+                ack = await _send_cmd(ws, Cmd.GET_DIAGNOSTICS, 'diag_1')
+                assert ack['ok'] is True
+                assert ack['data']['type'] == 'diagnostics'
+                assert len(ack['data']['modules']) == 8
+
+            # HTTP GET /api/v1/diagnostics (在线程池执行避免阻塞同进程事件循环)
+            def _fetch_http():
+                with urllib.request.urlopen(
+                    f'http://127.0.0.1:{server.bound_port}/api/v1/diagnostics', timeout=2.0
+                ) as resp:
+                    return json.loads(resp.read().decode('utf-8'))
+
+            body = await asyncio.to_thread(_fetch_http)
+            assert body['type'] == 'diagnostics'
+            assert body['overall'] == 'ok'
         finally:
             await server.stop()
             adp.close()

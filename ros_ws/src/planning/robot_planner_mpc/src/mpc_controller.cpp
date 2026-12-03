@@ -249,16 +249,23 @@ MpcOutput DifferentialMpcController::solve(const CubicTrajectory& traj,
   const double w_lo_step = std::max(-cfg_.w_max, prev_w - cfg_.alpha_max * dt);
   const double w_hi_step = std::min(cfg_.w_max, prev_w + cfg_.alpha_max * dt);
 
-  out.v_cmd = std::clamp(v_ff, cfg_.v_min, cfg_.v_max);
+  double v_out = std::clamp(v_ff, cfg_.v_min, cfg_.v_max);
   double w_out = (w_lo_step <= w_hi_step) ? std::clamp(w_ff, w_lo_step, w_hi_step)
                                           : std::clamp(w_ff, -cfg_.w_max, cfg_.w_max);
 
-  // 小偏差柔和航向死区：当横向误差 < 6cm、航向误差 < 4.5° 且所需角速度极小时归零，
-  // 防止为 3° 微噪去反复触发底盘行进转向硬件门槛导致左右画龙
-  if (std::abs(e0.y()) < 0.06 && std::abs(e0.z()) < 0.08 &&
-      std::abs(r0.omega) < 0.06 && std::abs(w_out) < 0.09) {
+  // 航向偏差较大时自动柔和降速，避免车头没对齐就顶着前行导致走廊内来回甩头
+  const double abs_eyaw = std::abs(e0.z());
+  if (abs_eyaw > 0.50) {
+    v_out *= std::max(0.25, std::cos(abs_eyaw));
+  }
+
+  // 小偏差柔和航向死区：当横向误差 < 8cm、航向误差 < 6.3° 且所需角速度较小时归零，
+  // 防止为微小定位噪声反复触发底盘行进转向硬件门槛导致左右摆头画龙
+  if (std::abs(e0.y()) < 0.08 && abs_eyaw < 0.11 &&
+      std::abs(r0.omega) < 0.08 && std::abs(w_out) < 0.13) {
     w_out = 0.0;
   }
+  out.v_cmd = v_out;
   out.w_cmd = w_out;
   out.solve_ms = std::chrono::duration<double, std::milli>(
                      std::chrono::steady_clock::now() - t0)

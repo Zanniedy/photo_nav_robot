@@ -134,3 +134,85 @@ TEST(MincoS2, OptimizesObstacleAvoidanceAndRespectsDynamics) {
   EXPECT_LE(max_v, cfg.v_max * 1.15);
   EXPECT_LE(max_a, cfg.a_max * 1.25);
 }
+
+TEST(MincoS2, MultiDiskFootprintAdjointGradientMatchesFiniteDifference) {
+  GridEsdfMap map;
+  map.updateLocalScanPoints(
+      Eigen::Vector2d(1.5, 0.0),
+      {Eigen::Vector2d(1.425, 0.375), Eigen::Vector2d(1.925, -0.325)},
+      4.0, 0.05);
+
+  MincoS2Config cfg;
+  cfg.v_max = 0.25;
+  cfg.a_max = 0.30;
+  cfg.w_max = 0.40;
+  cfg.use_custom_footprint = true;
+  cfg.footprint = robot_planner_mpc::RobotFootprint::fromBox(0.10, -0.30, 0.30);
+  cfg.safe_margin = 0.25;
+  cfg.heading_eps = 0.05;
+  MincoS2Optimizer opt(cfg);
+
+  const Eigen::Vector2d p0(0.0, 0.0), v0(0.20, 0.05);
+  const Eigen::Vector2d pM(3.0, 0.4), vM(0.0, 0.0);
+  const int M = 3;
+  Eigen::VectorXd x(2 * (M - 1) + M);
+  x << 1.0, 0.12, 2.0, 0.22, -0.25, -0.15, -0.10;
+
+  Eigen::VectorXd analytic_grad;
+  const double f0 = opt.evaluateObjectiveAndGrad(map, p0, v0, pM, vM, M, x, analytic_grad);
+  ASSERT_TRUE(std::isfinite(f0));
+
+  constexpr double eps = 1e-6;
+  Eigen::VectorXd dummy;
+  for (int k = 0; k < x.size(); ++k) {
+    Eigen::VectorXd xp = x, xm = x;
+    xp(k) += eps;
+    xm(k) -= eps;
+    const double fp = opt.evaluateObjectiveAndGrad(map, p0, v0, pM, vM, M, xp, dummy);
+    const double fm = opt.evaluateObjectiveAndGrad(map, p0, v0, pM, vM, M, xm, dummy);
+    const double fd = (fp - fm) / (2.0 * eps);
+    const double scale = std::max(1.0, std::abs(fd));
+    EXPECT_NEAR(analytic_grad(k), fd, 2e-4 * scale) << "index=" << k;
+  }
+}
+
+TEST(MincoS2, MultiDiskFootprintOptimizesWideAsymmetricClearance) {
+  GridEsdfMap map;
+  std::vector<Eigen::Vector2d> obs;
+  for (double y = -0.15; y <= 0.15; y += 0.05) {
+    obs.emplace_back(2.0, y);
+  }
+  map.updateLocalScanPoints(Eigen::Vector2d(2.0, 0.0), obs, 4.0, 0.05);
+
+  const auto fp = robot_planner_mpc::RobotFootprint::fromBox(0.10, -0.30, 0.30);
+  MincoS2Config cfg;
+  cfg.v_max = 0.28;
+  cfg.a_max = 0.50;
+  cfg.w_max = 0.55;
+  cfg.use_custom_footprint = true;
+  cfg.footprint = fp;
+  cfg.safe_margin = 0.18;
+  MincoS2Optimizer opt(cfg);
+
+  const std::vector<Eigen::Vector2d> wps = {
+      {0.0, 0.0}, {0.8, 0.15}, {1.6, 0.45}, {2.4, 0.45}, {3.2, 0.15}, {4.0, 0.0}};
+  CubicTrajectory traj;
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(opt.optimize(map, wps, Eigen::Vector2d(0.18, 0.0), Eigen::Vector2d(0.0, 0.0), traj));
+  const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+
+  double min_surface_clr = 1e9;
+  for (double t = 0.0; t <= traj.totalDuration(); t += 0.05) {
+    const auto s = traj.evaluate(t);
+    const double clr = fp.minSurfaceClearance(
+        s.pos, std::cos(s.yaw), std::sin(s.yaw),
+        [&](double x, double y) { return map.queryDistance(x, y); });
+    min_surface_clr = std::min(min_surface_clr, clr);
+  }
+
+  EXPECT_LT(ms, 40.0);
+  // 全部 6 个圆盘（含 60cm 宽与 -30cm 车尾）最小表面净空必须保持 >= 10cm 裕度
+  EXPECT_GE(min_surface_clr, 0.10);
+}

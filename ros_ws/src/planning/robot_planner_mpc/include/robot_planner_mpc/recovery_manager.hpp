@@ -73,7 +73,7 @@ public:
       attempts_ = 0;
     }
 
-    if (cmd_v < 0.08) {
+    if (cmd_v < 0.05) {
       stall_initialized_ = false;
       return false;
     }
@@ -86,10 +86,9 @@ public:
       return false;
     }
 
+    // 仅以真实平面位移作为推进判据：防止原地左右摆头 (dyaw 反复超 0.2rad 但不前进) 骗过卡死计时器
     const double moved = (rpos - stall_ref_pos_).norm();
-    const double dyaw = std::abs(std::atan2(std::sin(ryaw - stall_ref_yaw_),
-                                            std::cos(ryaw - stall_ref_yaw_)));
-    if (moved >= cfg_.stall_min_progress_m || dyaw >= cfg_.stall_min_yaw_rad) {
+    if (moved >= cfg_.stall_min_progress_m) {
       stall_ref_pos_ = rpos;
       stall_ref_yaw_ = ryaw;
       stall_ref_mono_ = t_mono;

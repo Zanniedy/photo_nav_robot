@@ -26,6 +26,7 @@
 #include "robot_planner_mpc/minco_s2.hpp"
 #include "robot_planner_mpc/mpc_controller.hpp"
 #include "robot_planner_mpc/recovery_manager.hpp"
+#include "robot_planner_mpc/robot_footprint.hpp"
 
 namespace robot_planner_mpc {
 
@@ -78,15 +79,35 @@ public:
     tight_detour_delay_ = declare_parameter<double>("tight_detour_delay", 1.5);
     local_esdf_half_size_ = declare_parameter<double>("local_esdf_half_size", 4.0);
     local_esdf_res_ = declare_parameter<double>("local_esdf_resolution", 0.05);
+    local_obstacle_memory_s_ = declare_parameter<double>("local_obstacle_memory_s", 8.0);
+    local_obstacle_raycast_clear_ = declare_parameter<bool>("local_obstacle_raycast_clear", true);
+
+    const bool footprint_use_box = declare_parameter<bool>("footprint_use_box", true);
+    const double footprint_front_x = declare_parameter<double>("footprint_front_x", 0.10);
+    const double footprint_rear_x = declare_parameter<double>("footprint_rear_x", -0.30);
+    const double footprint_half_width = declare_parameter<double>("footprint_half_width", 0.30);
 
     AStarConfig astar_cfg;
-    astar_cfg.search_resolution = declare_parameter<double>("search_resolution", 0.10);
-    astar_cfg.robot_radius = declare_parameter<double>("robot_radius", 0.26);
-    astar_cfg.hard_margin = declare_parameter<double>("hard_margin", 0.08);
-    astar_cfg.tight_margin = declare_parameter<double>("tight_margin", 0.02);
-    astar_cfg.safe_distance = declare_parameter<double>("safe_distance", 0.52);
-    astar_cfg.static_obstacle_penalty = declare_parameter<double>("static_obstacle_penalty", 15.0);
-    astar_cfg.esdf_proximity_weight = declare_parameter<double>("esdf_proximity_weight", 6.0);
+    astar_cfg.search_resolution = declare_parameter<double>("search_resolution", 0.15);
+    astar_cfg.robot_radius = declare_parameter<double>("robot_radius", 0.30);
+    astar_cfg.hard_margin = declare_parameter<double>("hard_margin", 0.14);
+    astar_cfg.tight_margin = declare_parameter<double>("tight_margin", 0.08);
+    astar_cfg.safe_distance = declare_parameter<double>("safe_distance", 0.65);
+    astar_cfg.safe_margin = declare_parameter<double>("safe_margin", 0.38);
+    astar_cfg.prune_extra_margin = declare_parameter<double>("prune_extra_margin", 0.06);
+    astar_cfg.heading_change_penalty = declare_parameter<double>("heading_change_penalty", 0.22);
+    astar_cfg.inplace_turn_penalty = declare_parameter<double>("inplace_turn_penalty", 0.55);
+    if (footprint_use_box) {
+      footprint_ = RobotFootprint::fromBox(footprint_front_x, footprint_rear_x, footprint_half_width);
+      astar_cfg.use_custom_footprint = true;
+      astar_cfg.footprint = footprint_;
+    } else {
+      footprint_ = RobotFootprint::fromCircle(astar_cfg.robot_radius);
+      astar_cfg.use_custom_footprint = false;
+      astar_cfg.footprint = footprint_;
+    }
+    astar_cfg.static_obstacle_penalty = declare_parameter<double>("static_obstacle_penalty", 80.0);
+    astar_cfg.esdf_proximity_weight = declare_parameter<double>("esdf_proximity_weight", 4.5);
     astar_cfg.local_horizon_m = declare_parameter<double>("local_horizon_m", 6.5);
     astar_cfg.segment_length_m = declare_parameter<double>("segment_length_m", 0.65);
     astar_cfg.max_segments = declare_parameter<int>("max_segments", 12);
@@ -102,7 +123,12 @@ public:
     minco_cfg.v_max = v_max;
     minco_cfg.a_max = a_max;
     minco_cfg.w_max = w_max;
-    minco_cfg.safe_dist = declare_parameter<double>("minco_safe_dist", 0.42);
+    minco_cfg.safe_dist = declare_parameter<double>("minco_safe_dist", 0.45);
+    minco_cfg.use_custom_footprint = footprint_use_box;
+    minco_cfg.footprint = footprint_;
+    minco_cfg.safe_margin = declare_parameter<double>("minco_safe_margin", 0.18);
+    minco_cfg.static_obs_weight_scale = declare_parameter<double>("minco_static_obs_scale", 0.15);
+    minco_cfg.heading_eps = declare_parameter<double>("minco_heading_eps", 0.05);
     minco_cfg.rho_time = declare_parameter<double>("minco_rho_time", 0.20);
     minco_cfg.w_obs = declare_parameter<double>("minco_w_obs", 1500.0);
     minco_cfg.w_vel = declare_parameter<double>("minco_w_vel", 2000.0);
@@ -193,8 +219,10 @@ public:
 
     RCLCPP_INFO(
         get_logger(),
-        "[自研规划MPC] 已启动（A* + 局部ESDF + MINCO三次优化 + LTV-MPC），v_max=%.2f a_max=%.2f w_max=%.2f",
-        v_max, a_max, w_max);
+        "[自研规划MPC] 已启动（A*+静态ESDF+局部ESDF+MINCO多圆盘优化+LTV-MPC），"
+        "v_max=%.2f a_max=%.2f w_max=%.2f 包络=[前%+.2f,后%+.2f,宽%.2f]m(%zu盘) 硬裕度=%.2fm",
+        v_max, a_max, w_max, footprint_.frontX(), footprint_.rearX(),
+        2.0 * footprint_.halfWidth(), footprint_.disks().size(), astar_cfg.hard_margin);
   }
 
 private:
@@ -249,7 +277,8 @@ private:
     cmd_pub_->publish(tw);
   }
 
-  void publishGlobalPath(const std::vector<Eigen::Vector2d>& pts) {
+  void publishGlobalPath(const std::vector<Eigen::Vector2d>& pts,
+                         const std::vector<double>& yaws = {}) {
     nav_msgs::msg::Path msg;
     msg.header.frame_id = global_frame_;
     msg.header.stamp = now();
@@ -259,7 +288,9 @@ private:
       ps.pose.position.x = pts[i].x();
       ps.pose.position.y = pts[i].y();
       double yaw = 0.0;
-      if (i + 1 < pts.size()) {
+      if (i < yaws.size() && std::isfinite(yaws[i])) {
+        yaw = yaws[i];
+      } else if (i + 1 < pts.size()) {
         const Eigen::Vector2d d = pts[i + 1] - pts[i];
         if (d.norm() > 1e-4) yaw = std::atan2(d.y(), d.x());
       } else if (i > 0) {
@@ -334,18 +365,48 @@ private:
     const double sn = std::sin(syaw);
 
     std::vector<Eigen::Vector2d> obs_world;
+    std::vector<Eigen::Vector2d> free_ray_ends;
     obs_world.reserve(scan.ranges.size());
+    if (local_obstacle_raycast_clear_) {
+      free_ray_ends.reserve(scan.ranges.size());
+    }
+    const double max_obs_r = local_esdf_half_size_ + 0.5;
+    const double max_clear_r = local_esdf_half_size_ + 0.2;
+    constexpr double kClearBeforeHitMargin = 0.14;
     for (size_t i = 0; i < scan.ranges.size(); ++i) {
       const float r = scan.ranges[i];
+      // Mid-70 侧方/后方盲区在 /scan 中为 +inf 或 NaN：直接跳过，绝不做射线清除
       if (!std::isfinite(r) || r < scan.range_min || r > scan.range_max) continue;
-      if (r > local_esdf_half_size_ + 0.5) continue;
       const double a = scan.angle_min + static_cast<double>(i) * scan.angle_increment;
-      const double lx = r * std::cos(a);
-      const double ly = r * std::sin(a);
-      obs_world.emplace_back(tx + cs * lx - sn * ly, ty + sn * lx + cs * ly);
+      const double ca = std::cos(a);
+      const double sa = std::sin(a);
+      if (r <= max_obs_r) {
+        const double lx = r * ca;
+        const double ly = r * sa;
+        obs_world.emplace_back(tx + cs * lx - sn * ly, ty + sn * lx + cs * ly);
+        if (local_obstacle_raycast_clear_ && r > 0.25) {
+          const double rc = r - kClearBeforeHitMargin;
+          const double fx = rc * ca;
+          const double fy = rc * sa;
+          free_ray_ends.emplace_back(tx + cs * fx - sn * fy, ty + sn * fx + cs * fy);
+        }
+      } else if (local_obstacle_raycast_clear_) {
+        // 实测命中远处墙体（有限值）：视场内本射线穿过局部窗口的部分确认空闲
+        const double fx = max_clear_r * ca;
+        const double fy = max_clear_r * sa;
+        free_ray_ends.emplace_back(tx + cs * fx - sn * fy, ty + sn * fx + cs * fy);
+      }
     }
 
-    map_.updateLocalScanPoints(Eigen::Vector2d(rx, ry), obs_world, local_esdf_half_size_, local_esdf_res_);
+    map_.updateLocalScanPointsWithMemory(
+        Eigen::Vector2d(rx, ry),
+        Eigen::Vector2d(tx, ty),
+        obs_world,
+        free_ray_ends,
+        last_scan_mono_,
+        local_obstacle_memory_s_,
+        local_esdf_half_size_,
+        local_esdf_res_);
     maybePublishLocalCostmap(last_scan_mono_);
   }
 
@@ -386,6 +447,7 @@ private:
     needs_stop_flush_ = true;
     mpc_.reset();
     recovery_.resetAll();
+    publishGlobalPath({});
     publishMincoLocalPath(CubicTrajectory());
     RCLCPP_INFO(get_logger(), "[自研规划MPC] 收到取消指令，平缓刹停并释放底盘控制权");
     if (had) {
@@ -394,16 +456,52 @@ private:
   }
 
   bool isRearBlocked(const Eigen::Vector2d& rpos, double ryaw) const {
-    if (!map_.hasLocalEsdf()) return false;
-    const double rear_clearance = astar_.config().robot_radius + 0.02;
-    const Eigen::Vector2d back_dir(-std::cos(ryaw), -std::sin(ryaw));
-    for (double d = 0.10; d <= 0.32; d += 0.08) {
+    if (!map_.hasLocalEsdf() && !map_.hasStaticEsdf()) return false;
+    const double cy = std::cos(ryaw);
+    const double sy = std::sin(ryaw);
+    const Eigen::Vector2d back_dir(-cy, -sy);
+    auto in_local = [&](double x, double y) { return map_.isInLocalEsdf(x, y); };
+    auto query_local = [&](double x, double y) { return map_.queryDistance(x, y); };
+    auto in_static = [&](double x, double y) { return map_.isInStaticMap(x, y); };
+    auto query_static = [&](double x, double y) { return map_.queryStaticDistance(x, y); };
+    constexpr double kRearSafetyMargin = 0.08;
+    for (double d = 0.06; d <= 0.42; d += 0.08) {
       const Eigen::Vector2d p = rpos + d * back_dir;
-      if (map_.isInLocalEsdf(p.x(), p.y()) && map_.queryDistance(p.x(), p.y()) < rear_clearance) {
+      if (map_.hasLocalEsdf() &&
+          !footprint_.isCollisionFree(p, cy, sy, kRearSafetyMargin, in_local, query_local)) {
+        return true;
+      }
+      // Mid-70 正后方为视场盲区：同步查静态地图 ESDF 防止车尾倒退顶到后方静态墙
+      if (map_.hasStaticEsdf() && !map_.isClearedByLiveRay(p.x(), p.y()) &&
+          !footprint_.isCollisionFree(p, cy, sy, 0.06, in_static, query_static)) {
         return true;
       }
     }
     return false;
+  }
+
+  // 检查原地掉头时 30cm 偏心车尾朝指定方向旋转是否会扫碰近处实时障碍或盲区静态墙
+  bool isTurnaroundSweepSafe(const Eigen::Vector2d& rpos, double ryaw, double dir_sign) const {
+    if (!map_.hasLocalEsdf() && !map_.hasStaticEsdf()) return true;
+    auto in_local = [&](double x, double y) { return map_.isInLocalEsdf(x, y); };
+    auto query_local = [&](double x, double y) { return map_.queryDistance(x, y); };
+    auto in_static = [&](double x, double y) { return map_.isInStaticMap(x, y); };
+    auto query_static = [&](double x, double y) { return map_.queryStaticDistance(x, y); };
+    constexpr double kSpinGuardMargin = 0.03;
+    for (int step = 1; step <= 4; ++step) {
+      const double yaw_test = ryaw + dir_sign * (static_cast<double>(step) * 0.26);  // 15°..60°
+      const double cy = std::cos(yaw_test);
+      const double sy = std::sin(yaw_test);
+      if (map_.hasLocalEsdf() &&
+          !footprint_.isCollisionFree(rpos, cy, sy, kSpinGuardMargin, in_local, query_local)) {
+        return false;
+      }
+      if (map_.hasStaticEsdf() &&
+          !footprint_.isCollisionFree(rpos, cy, sy, 0.01, in_static, query_static)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   void enterBackupRecovery(const Eigen::Vector2d& rpos, double t_mono, const char* reason) {
@@ -440,14 +538,19 @@ private:
 
   bool trajectoryBlockedAhead(double t_now) const {
     if (!has_traj_ || traj_.empty() || !map_.hasLocalEsdf()) return false;
-    const double check_clearance =
-        astar_.config().robot_radius + (used_tight_margin_ ? astar_.config().tight_margin : 0.04);
+    // 与规划门槛拉开充分滞回（仅当实测障碍逼近车身 3cm 内、真有擦碰风险时才触发重规划，
+    // 避免刚规划完的好轨迹被雷达微抖误判受阻陷入重规划死循环）
+    const double check_margin = used_tight_margin_ ? 0.02 : 0.035;
+    auto in_local = [&](double x, double y) { return map_.isInLocalEsdf(x, y); };
+    auto query_local = [&](double x, double y) { return map_.queryDistance(x, y); };
     const double T = traj_.totalDuration();
     const double t_end = std::min(T, t_now + 2.8);
-    for (double t = t_now + 0.15; t <= t_end; t += 0.10) {
-      const auto s = traj_.evaluate(t);
-      if (map_.isInLocalEsdf(s.pos.x(), s.pos.y()) &&
-          map_.queryDistance(s.pos.x(), s.pos.y()) < check_clearance) {
+    double last_yaw = 0.0;
+    for (double t = t_now + 0.25; t <= t_end; t += 0.10) {
+      const auto s = traj_.evaluate(t, last_yaw);
+      last_yaw = s.yaw;
+      if (!footprint_.isCollisionFree(
+              s.pos, std::cos(s.yaw), std::sin(s.yaw), check_margin, in_local, query_local)) {
         return true;
       }
     }
@@ -456,7 +559,7 @@ private:
 
   bool replanFrom(const Eigen::Vector2d& robot_pos, double robot_yaw, bool allow_tight) {
     const auto t0 = std::chrono::steady_clock::now();
-    const auto astar_res = astar_.plan(map_, robot_pos, goal_xy_, allow_tight);
+    const auto astar_res = astar_.plan(map_, robot_pos, goal_xy_, allow_tight, robot_yaw);
     if (!astar_res.success || astar_res.waypoints.size() < 2) {
       return false;
     }
@@ -511,7 +614,7 @@ private:
     used_tight_margin_ = astar_res.used_tight_margin;
     last_replan_mono_ = traj_start_mono_;
 
-    publishGlobalPath(astar_res.raw_path);
+    publishGlobalPath(astar_res.raw_path, astar_res.raw_yaws);
     publishMincoLocalPath(traj_);
 
     const double ms = std::chrono::duration<double, std::milli>(
@@ -564,6 +667,7 @@ private:
       needs_stop_flush_ = true;
       mpc_.reset();
       recovery_.resetAll();
+      publishGlobalPath({});
       publishMincoLocalPath(CubicTrajectory());
       RCLCPP_INFO(get_logger(), "[自研规划MPC] 已到达目标点 (%.2f, %.2f) (无终点yaw对齐，dist=%.2fm)",
                   done_goal.x(), done_goal.y(), dist_to_goal);
@@ -695,8 +799,22 @@ private:
 
     if (turnaround_active_) {
       recovery_.resetStallWatch();
+      double spin_sign = (bearing_err >= 0.0) ? 1.0 : -1.0;
+      if (!isTurnaroundSweepSafe(rpos, ryaw, spin_sign)) {
+        if (isTurnaroundSweepSafe(rpos, ryaw, -spin_sign)) {
+          spin_sign = -spin_sign;
+        } else {
+          // 两侧原地甩尾都会扫碰近障：禁止硬转，优先尝试直线脱困或平缓刹停
+          if (!isRearBlocked(rpos, ryaw) && recovery_.shouldTriggerOnBlocked(recovery_.config().backup_trigger_delay, t_mono)) {
+            enterBackupRecovery(rpos, t_mono, "原地掉头甩尾空间不足");
+          } else {
+            publishStopAndClear(false);
+          }
+          return;
+        }
+      }
       cmd_v_ = 0.0;
-      cmd_w_ = std::copysign(turnaround_wz_, bearing_err);
+      cmd_w_ = spin_sign * turnaround_wz_;
       geometry_msgs::msg::Twist tw;
       tw.linear.x = cmd_v_;
       tw.angular.z = cmd_w_;
@@ -705,11 +823,17 @@ private:
     }
 
     // 4. 误差态 LTV-MPC 同步求解 (v, w) 追踪空间投影前瞻点 MINCO (p, v, a, yaw, w, alpha)
-    const double t_eval = std::min(traj_.totalDuration(), traj_t_cursor_ + 0.15);
+    // 低速 0.20m/s 下取 0.35s (~7cm) 前瞻，兼顾弯道跟线与相位阻尼，防止贴脸微噪触发左右摆头
+    const double t_eval = std::min(traj_.totalDuration(), traj_t_cursor_ + 0.35);
     const auto mpc_out = mpc_.solve(traj_, t_eval, rx, ry, ryaw, cmd_v_, cmd_w_);
 
     cmd_v_ = mpc_out.v_cmd;
-    cmd_w_ = mpc_out.w_cmd;
+    // 角速度输出轻度一阶阻尼并抑制过零抖动（行进中 <0.12 rad/s 直接归零，避免跨死区抽搐）
+    double filtered_w = 0.55 * mpc_out.w_cmd + 0.45 * cmd_w_;
+    if (cmd_v_ > 0.05 && std::abs(filtered_w) < 0.12 && std::abs(mpc_out.err.z()) < 0.14) {
+      filtered_w = 0.0;
+    }
+    cmd_w_ = filtered_w;
 
     // 检测物理卡死（持续发前进速度但 3s 内既没位移也没转动）-> 触发 0.30m 脱困后退
     if (recovery_.updateProgressAndCheckStall(rpos, ryaw, cmd_v_, t_mono)) {
@@ -748,10 +872,13 @@ private:
   double tight_detour_delay_ = 1.5;
   double local_esdf_half_size_ = 4.0;
   double local_esdf_res_ = 0.05;
+  double local_obstacle_memory_s_ = 8.0;
+  bool local_obstacle_raycast_clear_ = true;
   double turnaround_enter_rad_ = 2.00;
   double turnaround_exit_rad_ = 1.31;
   double turnaround_wz_ = 0.46;
 
+  RobotFootprint footprint_;
   GridEsdfMap map_;
   AStarPlanner astar_;
   MincoS2Optimizer minco_;

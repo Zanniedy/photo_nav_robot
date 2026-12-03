@@ -74,3 +74,17 @@ TEST(RecoveryManager, EnforcesMaxAttemptsAndTimeoutSafety) {
   EXPECT_FALSE(rec.isBackingUp());
   EXPECT_FALSE(rec.canTrigger(10.0));
 }
+
+TEST(RecoveryManager, InPlaceHeadWaggingStillTriggersStallRecovery) {
+  RecoveryConfig cfg;
+  cfg.stall_timeout = 3.0;
+  cfg.stall_min_progress_m = 0.06;
+  cfg.max_attempts = 2;
+  RecoveryManager rec(cfg);
+
+  // 原地左右大幅摆头 (±25°)，但实际位移 < 0.03m，绝不能骗过卡死检测器！
+  EXPECT_FALSE(rec.updateProgressAndCheckStall(Eigen::Vector2d(0.0, 0.0), 0.0, 0.14, 0.0));
+  EXPECT_FALSE(rec.updateProgressAndCheckStall(Eigen::Vector2d(0.01, 0.0), 0.45, 0.14, 1.2));
+  EXPECT_FALSE(rec.updateProgressAndCheckStall(Eigen::Vector2d(0.02, 0.0), -0.45, 0.14, 2.4));
+  EXPECT_TRUE(rec.updateProgressAndCheckStall(Eigen::Vector2d(0.01, 0.0), 0.35, 0.14, 3.2));
+}

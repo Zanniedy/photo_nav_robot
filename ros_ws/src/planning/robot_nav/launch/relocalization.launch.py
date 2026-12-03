@@ -75,7 +75,7 @@ def launch_support_nodes(context):
                 'angle_increment': 0.008726646259971648,
                 'min_range': 0.30,
                 'max_range': 10.0,
-                'min_height': 0.18,
+                'min_height': 0.35,
                 'max_height': 1.40,
             }],
         ),

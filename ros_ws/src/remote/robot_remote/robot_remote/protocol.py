@@ -12,6 +12,7 @@ _RESERVED_NAMES = frozenset({'_staging', '_live_mapping'})
 
 class Cmd(IntEnum):
     GET_STATUS = 100
+    GET_DIAGNOSTICS = 101
     START_MAPPING = 1001
     RECORD_POINT = 1002
     DELETE_POINT = 1003
@@ -242,6 +243,32 @@ def make_event(event: str, **payload: Any) -> dict[str, Any]:
     out: dict[str, Any] = {'type': 'event', 'event': event}
     out.update(payload)
     return out
+
+
+def make_diagnostics(
+    overall: str,
+    summary: str,
+    modules: list[dict[str, Any]],
+    ts: float,
+) -> dict[str, Any]:
+    return {
+        'type': 'diagnostics',
+        'ts': round(float(ts), 3),
+        'overall': str(overall),
+        'summary': str(summary),
+        'modules': modules,
+    }
+
+
+def make_path_frame(
+    global_pts: list[list[float]],
+    local_pts: list[list[float]],
+) -> dict[str, Any]:
+    return {
+        'type': 'path',
+        'global': global_pts,
+        'local': local_pts,
+    }
 
 
 def dumps_json(obj: dict[str, Any]) -> str:
