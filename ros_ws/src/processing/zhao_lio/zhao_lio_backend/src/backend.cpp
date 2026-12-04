@@ -643,6 +643,14 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
   const std::vector<Eigen::Vector3f> src = registration_source(kf);
   std::vector<Pose> inits;
   const bool local_manual_seed = use_prediction && manual_pose_pending_;
+  // 若上一帧已通过远方全局初筛进入二次确认，直接走纯全局确认，避免先跑无效局部搜索清掉 streak
+  bool local_history_seed = !local_manual_seed && use_prediction && ever_trusted_;
+  if (local_history_seed && auto_reloc_streak_ > 0) {
+    const Pose pending_body = pending_auto_T_map_odom_ * kf.T_odom;
+    if ((pending_body.translation() - last_T_map_body_.translation()).head<2>().norm() > 3.5) {
+      local_history_seed = false;
+    }
+  }
   double best_sc_dist = 1.0;
 
   // 计算先验地图关键帧的高程包络，用于拦截三维配准误把地板配到天花板/墙面的“飞天解”
@@ -657,6 +665,7 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
   }
 
   Pose manual_base = Pose::Identity();
+  Pose hist_base = Pose::Identity();
   if (local_manual_seed) {
     // 人工 /initialpose 或地图 Home 点：统一按当前重力做水平对齐，并按最近先验关键帧自动补齐楼层高程 Z
     if (has_manual_body_pose_) {
@@ -684,23 +693,24 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
       T.linear() = rot_z(deg * M_PI / 180.0) * manual_base.linear();
       inits.push_back(T);
     }
-  } else {
-    if (use_prediction) {
-      Pose base = T_map_odom_ * kf.T_odom;
-      // 失锁后前端里程计已重置回原点，T_map_odom_*kf.T_odom 已失效；改用最后一次可信地图位姿+当前重力调平作为局部种子
-      if (state_ == State::kLost && ever_trusted_) {
-        base = Pose::Identity();
-        base.translation() = last_T_map_body_.translation();
-        base.linear() = rot_z(yaw_of(last_T_map_body_.linear())) * leveling(kf.up_body);
-      }
-      const int steps = std::max(1, static_cast<int>(std::lround(360.0 / p_.reloc_yaw_step_deg)));
-      for (int k = 0; k < steps; ++k) {
-        const double off = (k % 2 ? 1 : -1) * ((k + 1) / 2) * 2 * M_PI / steps;
-        Pose T = base;
-        T.linear() = rot_z(off) * base.linear();
-        inits.push_back(T);
-      }
+  } else if (local_history_seed) {
+    // 第一层：基于最后可信历史位姿的纯局部邻域搜索（绝不混入远方 ScanContext 种子制造走廊假歧义；失败后自动降级全图全局检索）
+    const Pose raw = (state_ == State::kLost) ? last_T_map_body_ : (T_map_odom_ * kf.T_odom);
+    hist_base = Pose::Identity();
+    hist_base.translation() = raw.translation();
+    hist_base.linear() = rot_z(yaw_of(raw.linear())) * leveling(kf.up_body);
+    const int steps = std::max(1, static_cast<int>(std::lround(360.0 / p_.reloc_yaw_step_deg)));
+    for (int k = 0; k < steps; ++k) {
+      const double off = (k % 2 ? 1 : -1) * ((k + 1) / 2) * 2 * M_PI / steps;
+      Pose T = hist_base;
+      T.linear() = rot_z(off) * hist_base.linear();
+      inits.push_back(T);
     }
+    if (auto_reloc_streak_ > 0) {
+      inits.push_back(pending_auto_T_map_odom_ * kf.T_odom);
+    }
+  } else {
+    // 第二层：纯全图 ScanContext 全局检索（用于上电无初值，或局部邻域搜索失败说明车已被推远/漂远）
     if (auto_reloc_streak_ > 0) {
       // 二次确认阶段：优先加入上一帧通过验证推算出的预测位姿
       inits.push_back(pending_auto_T_map_odom_ * kf.T_odom);
@@ -733,6 +743,10 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
       const double dxy = (T.translation() - manual_base.translation()).head<2>().norm();
       const double dz = std::abs(T.translation().z() - manual_base.translation().z());
       if (dxy > 2.0 || dz > 0.80) return false;
+    } else if (local_history_seed) {
+      const double dxy = (T.translation() - last_T_map_body_.translation()).head<2>().norm();
+      const double dz = std::abs(T.translation().z() - last_T_map_body_.translation().z());
+      if (dxy > 3.0 || dz > 0.80) return false;
     } else if (!map_kf_poses_.empty()) {
       const double z = T.translation().z();
       if (z < map_z_min - 0.8 || z > map_z_max + 0.8) return false;
@@ -740,13 +754,33 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
     return true;
   };
 
+  // 玻璃/栏杆区域非平面点占比高，导致纯 PCA 平面内点率常在 0.20~0.28，但三维地图重合率高达 0.80~0.91；
+  // 人工种子以高重合率 + 足够立面约束 + 低 RMSE + 低倾角为主判据，不再误杀栏杆/玻璃区域
   const double rmse_limit = local_manual_seed ? std::min(p_.max_rmse, 0.095) : p_.reloc_max_rmse;
+  const double min_inliers = local_manual_seed ? std::min(p_.min_inlier_ratio, 0.20) : p_.reloc_min_inlier_ratio;
+  const double min_overlap = local_manual_seed ? p_.manual_min_map_overlap : p_.reloc_min_map_overlap;
+  const double min_wall_ratio = local_manual_seed ? std::min(0.08, p_.reloc_min_wall_inlier_ratio)
+                                                  : p_.reloc_min_wall_inlier_ratio;
+  const int min_wall_pts = local_manual_seed ? std::min(45, p_.reloc_min_wall_inliers)
+                                             : (local_history_seed ? std::min(55, p_.reloc_min_wall_inliers)
+                                                                   : p_.reloc_min_wall_inliers);
+
+  auto is_quality_ok = [&](const RegistrationResult& r) -> bool {
+    return r.converged && r.rank >= 6 && pose_physically_valid(r.T) && r.inlier_ratio >= min_inliers &&
+           r.map_overlap_ratio >= min_overlap && r.wall_inlier_ratio >= min_wall_ratio &&
+           r.wall_inliers >= min_wall_pts && r.rmse <= rmse_limit;
+  };
+
   RegistrationResult best, second;
   RegistrationResult raw_best;
+  std::vector<RegistrationResult> local_qualified;
   for (const Pose& init : inits) {
     const RegistrationResult r = register_scan(*prior_map_, src, init, p_.reg, true);
     if (r.converged && score_of(r) > score_of(raw_best)) raw_best = r;
     if (!r.converged || r.rank < 6 || r.rmse > rmse_limit || !pose_physically_valid(r.T)) continue;
+    if (local_history_seed && is_quality_ok(r)) {
+      local_qualified.push_back(r);
+    }
     if (score_of(r) > score_of(best)) {
       const bool same = (r.T.translation() - best.T.translation()).norm() < 1.0 &&
                         rot_angle(best.T.inverse() * r.T) < 0.2;
@@ -759,18 +793,7 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
     }
   }
 
-  // 玻璃/栏杆区域非平面点占比高，导致纯 PCA 平面内点率常在 0.20~0.28，但三维地图重合率高达 0.80~0.91；
-  // 人工种子以高重合率 + 足够立面约束 + 低 RMSE + 低倾角为主判据，不再误杀栏杆/玻璃区域
-  const double min_inliers = local_manual_seed ? std::min(p_.min_inlier_ratio, 0.20) : p_.reloc_min_inlier_ratio;
-  const double min_overlap = local_manual_seed ? p_.manual_min_map_overlap : p_.reloc_min_map_overlap;
-  const double min_wall_ratio = local_manual_seed ? std::min(0.08, p_.reloc_min_wall_inlier_ratio)
-                                                  : p_.reloc_min_wall_inlier_ratio;
-  const int min_wall_pts = local_manual_seed ? std::min(45, p_.reloc_min_wall_inliers) : p_.reloc_min_wall_inliers;
-
-  const bool quality_ok = best.converged && best.rank >= 6 && pose_physically_valid(best.T) &&
-                          best.inlier_ratio >= min_inliers && best.map_overlap_ratio >= min_overlap &&
-                          best.wall_inlier_ratio >= min_wall_ratio && best.wall_inliers >= min_wall_pts &&
-                          best.rmse <= rmse_limit;
+  const bool quality_ok = is_quality_ok(best);
 
   if (!quality_ok) {
     const RegistrationResult& diag = best.converged ? best : raw_best;
@@ -793,6 +816,13 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
               diag.T.translation().x(), diag.T.translation().y(), diag.T.translation().z()));
       return relocalize(kf, false);
     }
+    if (local_history_seed) {
+      // 局部历史邻域 (3m) 未匹配达标（车可能已被推走或漂远）：保留二次确认状态并立即降级全图 ScanContext 全局检索
+      log(fmt("[重定位] 关键帧 %d (历史局部邻域3m) 未达标（重合率=%.2f, 内点率=%.2f, 立面=%d点, "
+              "RMSE=%.3fm），自动切换全图 ScanContext 全局检索...",
+              kf.id, diag.map_overlap_ratio, diag.inlier_ratio, diag.wall_inliers, diag.rmse));
+      return relocalize(kf, false);
+    }
     auto_reloc_streak_ = 0;
     log(fmt("[重定位] 关键帧 %d (%s) 三维几何校验未通过（共评估 %zu 个候选）："
             "地图重合率=%.2f(需>=%.2f), 总内点率=%.2f(需>=%.2f), 立面内点=%.2f/%d点(需>=%.2f/%d点), "
@@ -804,22 +834,55 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
     return false;
   }
 
-  const bool suspect_local_consistent =
-      (state_ == State::kSuspect && ever_trusted_ &&
-       (best.T.translation() - last_T_map_body_.translation()).head<2>().norm() <= 2.0 &&
-       best.map_overlap_ratio >= 0.80 &&
-       (!second.converged || (second.T.translation() - last_T_map_body_.translation()).head<2>().norm() > 2.5));
-  if (!local_manual_seed && !suspect_local_consistent && second.converged &&
-      score_of(second) > score_of(best) - p_.reloc_ambiguity_margin) {
-    auto_reloc_streak_ = 0;
-    log(fmt("[重定位] 关键帧 %d 检测到走廊/相似结构歧义，拒绝盲目通过：最优综合得分=%.2f vs 次优=%.2f "
-            "(最优重合率=%.2f, 内点率=%.2f)",
-            kf.id, score_of(best), score_of(second), best.map_overlap_ratio, best.inlier_ratio));
-    return false;
+  // 局部历史邻域恢复：在近优合格解集合内按离历史位姿 hist_base 的距离唯一消歧，彻底消除走廊原地对称假歧义
+  bool fast_suspect_recover = false;
+  if (local_history_seed) {
+    const double top_score = score_of(best);
+    auto prior_cost = [&](const Pose& T) {
+      const double dxy = (T.translation() - hist_base.translation()).head<2>().norm();
+      const double dyaw = std::abs(rot_angle(hist_base.inverse() * T));
+      return dxy + 0.6 * dyaw;
+    };
+    double best_prior = prior_cost(best.T);
+    for (const auto& cand : local_qualified) {
+      if (score_of(cand) >= top_score - p_.reloc_ambiguity_margin) {
+        const double pc = prior_cost(cand.T);
+        if (pc < best_prior) {
+          best_prior = pc;
+          best = cand;
+        }
+      }
+    }
+    const double dxy_hist = (best.T.translation() - hist_base.translation()).head<2>().norm();
+    const double dyaw_hist = std::abs(rot_angle(hist_base.inverse() * best.T));
+    if (state_ == State::kSuspect && dxy_hist <= 1.2 && dyaw_hist <= 35.0 * M_PI / 180.0 &&
+        best.map_overlap_ratio >= 0.80) {
+      fast_suspect_recover = true;
+    }
   }
 
-  // 自动全局重定位（含失锁/可疑恢复）：一律强制多关键帧时间一致性确认，杜绝单帧误匹配跳变
-  const int required_confirm = !local_manual_seed ? std::max(1, p_.reloc_confirm_keyframes) : 1;
+  // 纯全局无先验搜索：检查走廊相似结构歧义；但若已进入二次确认且与上一帧待确认位姿时空一致则放行确认
+  if (!local_manual_seed && !local_history_seed && second.converged &&
+      score_of(second) > score_of(best) - p_.reloc_ambiguity_margin) {
+    bool agrees_with_pending = false;
+    if (auto_reloc_streak_ > 0) {
+      const Pose cand_T_map_odom = normalized(best.T * kf.T_odom.inverse());
+      const double pos_diff = (cand_T_map_odom.translation() - pending_auto_T_map_odom_.translation()).norm();
+      const double rot_diff = rot_angle(pending_auto_T_map_odom_.inverse() * cand_T_map_odom);
+      agrees_with_pending = (pos_diff <= 0.30 && rot_diff <= 6.0 * M_PI / 180.0);
+    }
+    if (!agrees_with_pending) {
+      auto_reloc_streak_ = 0;
+      log(fmt("[重定位] 关键帧 %d (全局) 检测到走廊/相似结构歧义，拒绝盲目通过：最优综合得分=%.2f vs 次优=%.2f "
+              "(最优重合率=%.2f, 内点率=%.2f)",
+              kf.id, score_of(best), score_of(second), best.map_overlap_ratio, best.inlier_ratio));
+      return false;
+    }
+  }
+
+  // 自动全局重定位与失锁恢复：强制多关键帧时间一致性确认；SUSPECT 高重合原位恢复允许 1 帧秒回
+  const int required_confirm =
+      (local_manual_seed || fast_suspect_recover) ? 1 : std::max(1, p_.reloc_confirm_keyframes);
   if (required_confirm > 1) {
     const Pose cand_T_map_odom = normalized(best.T * kf.T_odom.inverse());
     if (auto_reloc_streak_ > 0) {
@@ -828,8 +891,9 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
       if (pos_diff <= 0.30 && rot_diff <= 6.0 * M_PI / 180.0) {
         ++auto_reloc_streak_;
       } else {
-        log(fmt("[重定位] 关键帧 %d 全局候选与上一帧不一致 (位移差=%.2fm, 角度差=%.1f°)，重新累计确认 (1/%d)",
-                kf.id, pos_diff, rot_diff * 180.0 / M_PI, required_confirm));
+        log(fmt("[重定位] 关键帧 %d (%s) 候选与上一帧不一致 (位移差=%.2fm, 角度差=%.1f°)，重新累计确认 (1/%d)",
+                kf.id, local_history_seed ? "历史局部" : "全局", pos_diff, rot_diff * 180.0 / M_PI,
+                required_confirm));
         pending_auto_T_map_odom_ = cand_T_map_odom;
         auto_reloc_streak_ = 1;
       }
@@ -839,22 +903,25 @@ bool Backend::relocalize(Keyframe& kf, bool use_prediction) {
     }
 
     if (auto_reloc_streak_ < required_confirm) {
-      log(fmt("[重定位] 关键帧 %d 初次全局匹配达标 (%d/%d)，等待下一关键帧二次验证："
+      log(fmt("[重定位] 关键帧 %d (%s) 初次匹配达标 (%d/%d)，等待下一关键帧二次验证："
               "候选位置=(%.2f, %.2f, %.2f) 航向=%.1f°, 地图重合率=%.2f, 总内点率=%.2f, 立面内点率=%.2f, RMSE=%.3fm",
-              kf.id, auto_reloc_streak_, required_confirm, best.T.translation().x(), best.T.translation().y(),
-              best.T.translation().z(), yaw_of(best.T.linear()) * 180.0 / M_PI, best.map_overlap_ratio,
-              best.inlier_ratio, best.wall_inlier_ratio, best.rmse));
+              kf.id, local_history_seed ? "历史局部" : "全局", auto_reloc_streak_, required_confirm,
+              best.T.translation().x(), best.T.translation().y(), best.T.translation().z(),
+              yaw_of(best.T.linear()) * 180.0 / M_PI, best.map_overlap_ratio, best.inlier_ratio,
+              best.wall_inlier_ratio, best.rmse));
       return false;
     }
   }
 
   anchor_at(kf, best.T, best.sqrt_info);
   ++stats_.relocalizations;
+  const char* mode_desc =
+      local_manual_seed ? "人工/Home精配准" : (local_history_seed ? "历史邻域局部恢复" : "高门槛全图全局确认");
   log(fmt("[重定位] 三维重定位通过！模式=%s, 关键帧=%d, 位置=(%.2f, %.2f, %.2f), 航向=%.1f°, "
           "地图重合率=%.2f, 总内点率=%.2f, 立面内点率=%.2f(%d点), RMSE=%.3fm",
-          local_manual_seed ? "人工/Home精配准" : "高门槛自动全局确认", kf.id, best.T.translation().x(),
-          best.T.translation().y(), best.T.translation().z(), yaw_of(best.T.linear()) * 180.0 / M_PI,
-          best.map_overlap_ratio, best.inlier_ratio, best.wall_inlier_ratio, best.wall_inliers, best.rmse));
+          mode_desc, kf.id, best.T.translation().x(), best.T.translation().y(), best.T.translation().z(),
+          yaw_of(best.T.linear()) * 180.0 / M_PI, best.map_overlap_ratio, best.inlier_ratio,
+          best.wall_inlier_ratio, best.wall_inliers, best.rmse));
   return true;
 }
 
@@ -920,8 +987,12 @@ void Backend::handle_localization(Keyframe& kf, bool new_session) {
         has_anchored_z_ = true;
       }
       set_state(State::kNormal, "点云与地图匹配正常");
+      // 仅在定位高度可信（6自由度满秩 + 高内点率 + 高地图重合率 + 低RMSE + 车身水平<=15°）时才允许用过滤后点云更新先验地图
+      const double up_z = (r.T.linear() * kf.up_body).z();
+      constexpr double kMaxUpdateTiltCos = 0.965925826;  // cos(15 deg)
       accepted_good_obs = (r.rank >= 6 && r.inlier_ratio >= p_.map_update_min_inlier_ratio &&
-                           r.rmse <= p_.map_update_max_rmse);
+                           r.map_overlap_ratio >= 0.72 && r.rmse <= p_.map_update_max_rmse &&
+                           up_z >= kMaxUpdateTiltCos);
     } else {
       ++stats_.map_rejected_nis;
       conflict = true;
@@ -1054,9 +1125,10 @@ void Backend::update_local_map(Keyframe& kf) {
     }
   }
 
-  // 更新 3D 体素置信度（需连续 >=2 个良好关键帧一致命中才确认写入 map.pcd / prior_map_，过滤动态行人）
+  // 更新 3D 体素置信度（单关键帧内至少命中 >=2 个滤波后点滤除玻璃离群飞点，且连续 >=2 帧一致命中才写入 map.pcd / prior_map_）
   std::vector<Eigen::Vector3f> newly_confirmed_3d;
   for (const auto& kv : hits_3d) {
+    if (kv.second.count < 2) continue;
     const Eigen::Vector3f mean_pt = kv.second.sum / static_cast<float>(kv.second.count);
     auto it = up.voxels_3d.find(kv.first);
     if (it == up.voxels_3d.end()) {

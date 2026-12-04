@@ -652,12 +652,27 @@ class RobotController extends ChangeNotifier {
   }
 
   Future<void> deleteMap(String mapName) async {
+    double freedMb = 0.0;
+    int removedFiles = 0;
     final ok = await _exec(
       Cmd.deleteMap,
       data: {'map_name': mapName},
-      okToast: '已删除地图 $mapName',
+      onSuccess: (d) {
+        freedMb = (d['freed_mb'] as num?)?.toDouble() ?? 0.0;
+        removedFiles = (d['removed_files'] as num?)?.toInt() ?? 0;
+      },
     );
     if (ok) {
+      if (_mapData?.mapName == mapName) {
+        _mapData = null;
+        _mapImage?.dispose();
+        _mapImage = null;
+        _safeNotify();
+      }
+      final detail = freedMb > 0
+          ? '已同步删除板端地图 $mapName（清理 $removedFiles 个文件，释放 ${freedMb.toStringAsFixed(1)} MB）'
+          : '已同步删除板端地图资源 $mapName';
+      _pushToast(detail);
       await refreshMaps();
     }
   }

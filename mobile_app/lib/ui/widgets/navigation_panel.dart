@@ -176,6 +176,38 @@ class _NavigationPanelState extends State<NavigationPanel> {
     }
   }
 
+  Future<void> _confirmDeleteMap(BuildContext context, MapSummary m) async {
+    final sizeHint = m.sizeMb > 0 ? '（约 ${m.sizeMb.toStringAsFixed(1)} MB）' : '';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('确认删除板端地图资源？'),
+        content: Text(
+          '将同步永久删除机器人板端地图「${m.mapName}」$sizeHint 的全部文件：\n'
+          '• 3D 点云与关键帧 (map.pcd / clouds.bin / keyframes.txt)\n'
+          '• 2D 栅格图 (map.pgm / map.yaml)\n'
+          '• 点位、巡逻路线与先验轨道骨架 (points.json / tracks.json)\n\n'
+          '此操作不可撤销，确定删除吗？',
+          style: const TextStyle(fontSize: 13),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认永久删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await controller.deleteMap(m.mapName);
+    }
+  }
+
   Widget _buildIdleSidebar(BuildContext context) {
     final maps = controller.savedMaps;
     return Column(
@@ -277,7 +309,9 @@ class _NavigationPanelState extends State<NavigationPanel> {
                                   ),
                                 ),
                                 Text(
-                                  '${m.pointCount}点 · ${m.routeCount}路线${m.hasHome ? " · 🏠" : ""}',
+                                  '${m.pointCount}点 · ${m.routeCount}路线'
+                                  '${m.sizeMb > 0 ? " · ${m.sizeMb.toStringAsFixed(1)}MB" : ""}'
+                                  '${m.hasHome ? " · 🏠" : ""}',
                                   style: const TextStyle(
                                     fontSize: 11,
                                     color: Colors.white60,
@@ -301,9 +335,13 @@ class _NavigationPanelState extends State<NavigationPanel> {
                           ),
                           IconButton(
                             visualDensity: VisualDensity.compact,
-                            tooltip: '删除地图',
-                            onPressed: () => controller.deleteMap(m.mapName),
-                            icon: const Icon(Icons.delete_outline, size: 16),
+                            tooltip: '同步删除板端地图与点云资源',
+                            onPressed: () => _confirmDeleteMap(context, m),
+                            icon: const Icon(
+                              Icons.delete_outline,
+                              size: 16,
+                              color: Colors.redAccent,
+                            ),
                           ),
                           FilledButton.tonal(
                             style: FilledButton.styleFrom(

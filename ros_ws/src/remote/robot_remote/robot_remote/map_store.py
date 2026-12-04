@@ -526,6 +526,20 @@ class MapStore:
                 'has_home': draft_home is not None,
             }
 
+    @staticmethod
+    def _dir_size_bytes(path: Path) -> int:
+        total = 0
+        try:
+            for item in path.rglob('*'):
+                if item.is_file():
+                    try:
+                        total += item.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
+
     def list_maps(self) -> list[dict[str, Any]]:
         with self._lock:
             out: list[dict[str, Any]] = []
@@ -535,12 +549,14 @@ class MapStore:
                 if not (entry / 'map.yaml').is_file():
                     continue
                 doc = self._load_points_doc(entry)
+                size_bytes = self._dir_size_bytes(entry)
                 out.append({
                     'map_name': entry.name,
                     'point_count': len(doc['points']),
                     'route_count': len(doc['routes']),
                     'has_home': doc['home_point_id'] is not None,
                     'has_3d_package': (entry / 'keyframes.txt').is_file(),
+                    'size_mb': round(size_bytes / (1024.0 * 1024.0), 2),
                 })
             return out
 
@@ -612,12 +628,42 @@ class MapStore:
                 'track': self._load_tracks_doc(mdir),
             }
 
-    def delete_map(self, map_name: str) -> None:
+    def delete_map(self, map_name: str) -> dict[str, Any]:
         with self._lock:
-            mdir = self._map_dir(map_name)
-            if not mdir.is_dir():
+            valid = validate_identifier(map_name, 'map_name')
+            mdir = self.maps_root / valid
+            # 顺手检查并清理 maps/ 根目录下可能存在的同名历史散落点云/栅格文件
+            legacy_files = [
+                p
+                for p in self.maps_root.glob(f'{valid}.*')
+                if p.is_file() and p.name != valid
+            ]
+            if not mdir.is_dir() and not legacy_files:
                 raise CommandError(ErrCode.NOT_FOUND, f'地图不存在: {map_name}')
-            shutil.rmtree(mdir)
+            freed_bytes = 0
+            removed_files = 0
+            if mdir.is_dir():
+                for item in mdir.rglob('*'):
+                    if item.is_file():
+                        removed_files += 1
+                        try:
+                            freed_bytes += item.stat().st_size
+                        except OSError:
+                            pass
+                shutil.rmtree(mdir)
+            for lf in legacy_files:
+                try:
+                    freed_bytes += lf.stat().st_size
+                    lf.unlink()
+                    removed_files += 1
+                except OSError:
+                    pass
+            return {
+                'deleted': valid,
+                'removed_files': removed_files,
+                'freed_bytes': freed_bytes,
+                'freed_mb': round(freed_bytes / (1024.0 * 1024.0), 2),
+            }
 
     def record_map_point(
         self,

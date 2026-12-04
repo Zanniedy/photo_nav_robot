@@ -149,12 +149,16 @@ class MapSummary {
   final int pointCount;
   final int routeCount;
   final bool hasHome;
+  final bool has3dPackage;
+  final double sizeMb;
 
   const MapSummary({
     required this.mapName,
     required this.pointCount,
     required this.routeCount,
     required this.hasHome,
+    this.has3dPackage = false,
+    this.sizeMb = 0.0,
   });
 
   factory MapSummary.fromJson(Map<String, dynamic> json) {
@@ -163,6 +167,8 @@ class MapSummary {
       pointCount: (json['point_count'] as num?)?.toInt() ?? 0,
       routeCount: (json['route_count'] as num?)?.toInt() ?? 0,
       hasHome: (json['has_home'] as bool?) ?? false,
+      has3dPackage: (json['has_3d_package'] as bool?) ?? false,
+      sizeMb: (json['size_mb'] as num?)?.toDouble() ?? 0.0,
     );
   }
 }

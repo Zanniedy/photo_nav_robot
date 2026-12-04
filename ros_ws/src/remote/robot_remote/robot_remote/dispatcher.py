@@ -682,11 +682,14 @@ class Dispatcher:
             return {'deleted': rid}
 
         if cmd == Cmd.DELETE_MAP:
-            self._require_state_locked({SysState.IDLE})
+            if self._state in (SysState.MAPPING, SysState.SAVING_MAP):
+                raise CommandError(ErrCode.INVALID_STATE, '建图或保存中不支持删除地图')
             mname = validate_identifier(d.get('map_name'), 'map_name')
-            self.store.delete_map(mname)
+            if self._current_map == mname:
+                raise CommandError(ErrCode.INVALID_STATE, f'地图 {mname} 正在导航使用中，请先退出当前导航地图再删除')
+            res = self.store.delete_map(mname)
             self._events.append(make_event('data_synced', map_name=mname, reason='delete_map'))
-            return {'deleted': mname}
+            return res
 
         if cmd == Cmd.SET_INITIAL_POSE:
             self._require_state_locked({
