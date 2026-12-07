@@ -32,6 +32,8 @@ def _clamp(val: float, limit: float) -> float:
 class GatewayConfig:
     max_vx: float = 0.28
     max_wz: float = 0.50
+    root_max_vx: float = 1.50
+    root_max_wz: float = 3.00
     teleop_timeout_s: float = 0.30
     maps_root: str = '~/max_robot/maps'
     slice_cfg: SliceConfig = field(default_factory=SliceConfig)
@@ -116,7 +118,9 @@ class Dispatcher:
         ch = self._teleop_channel
         self._teleop_active = False
         self._teleop_client = None
-        if ch == 'gated':
+        if ch == 'raw_u' and hasattr(self.adapter, 'publish_raw_u'):
+            self.adapter.publish_raw_u(0.0, 0.0)
+        elif ch == 'gated':
             self.adapter.publish_gated_cmd_vel(0.0, 0.0)
         else:
             self.adapter.publish_direct_cmd_vel(0.0, 0.0)
@@ -429,9 +433,21 @@ class Dispatcher:
                 SysState.NAV_READY,
                 SysState.PATROL_PAUSED,
             })
-            vx = _clamp(require_finite_float(d, 'vx'), self.config.max_vx)
-            wz = _clamp(require_finite_float(d, 'wz'), self.config.max_wz)
-            channel = 'gated' if self._state in (SysState.NAV_READY, SysState.PATROL_PAUSED) else 'direct'
+            if bool(d.get('raw_u', False)) and hasattr(self.adapter, 'publish_raw_u'):
+                u_vy = _clamp(require_finite_float(d, 'vx'), 1.0)
+                u_wz = _clamp(require_finite_float(d, 'wz'), 1.0)
+                self.adapter.publish_raw_u(u_vy, u_wz)
+                self._teleop_active = (u_vy != 0.0 or u_wz != 0.0)
+                self._teleop_channel = 'raw_u'
+                self._teleop_client = client_id
+                self._last_teleop_ts = self._clock()
+                return {'vx': u_vy, 'wz': u_wz, 'raw_u': True}
+            is_root = bool(d.get('root_debug', False))
+            lim_vx = self.config.root_max_vx if is_root else self.config.max_vx
+            lim_wz = self.config.root_max_wz if is_root else self.config.max_wz
+            vx = _clamp(require_finite_float(d, 'vx'), lim_vx)
+            wz = _clamp(require_finite_float(d, 'wz'), lim_wz)
+            channel = 'gated' if (not is_root and self._state in (SysState.NAV_READY, SysState.PATROL_PAUSED)) else 'direct'
             if channel == 'gated':
                 self.adapter.publish_gated_cmd_vel(vx, wz)
             else:

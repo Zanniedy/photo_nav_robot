@@ -53,6 +53,7 @@ class RosAdapter:
         )
 
         self._direct_cmd_pub = self.node.create_publisher(Twist, '/cmd_vel', 10)
+        self._raw_u_pub = self.node.create_publisher(Twist, '/robot/cmd_raw_u', 10)
         self._gated_cmd_pub = self.node.create_publisher(
             Twist, '/localization_gate/input_cmd_vel', 10
         )
@@ -429,6 +430,12 @@ class RosAdapter:
         msg.linear.x = float(vx)
         msg.angular.z = float(wz)
         self._gated_cmd_pub.publish(msg)
+
+    def publish_raw_u(self, u_vy: float, u_wz: float) -> None:
+        msg = Twist()
+        msg.linear.x = max(-1.0, min(1.0, float(u_vy)))
+        msg.angular.z = max(-1.0, min(1.0, float(u_wz)))
+        self._raw_u_pub.publish(msg)
 
     def set_estop(self, enabled: bool) -> None:
         self._estop_pub.publish(Bool(data=bool(enabled)))

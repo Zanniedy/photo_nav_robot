@@ -10,7 +10,7 @@ robot_input:
     imu_frame: imu_link
     lidar_frame: mid70_link
     imu_time_mode: preserve
-    lidar_time_mode: preserve
+    lidar_time_mode: host_anchor
     imu_time_offset_sec: 0.0
     lidar_time_offset_sec: 0.0
     max_age_sec: 0.5

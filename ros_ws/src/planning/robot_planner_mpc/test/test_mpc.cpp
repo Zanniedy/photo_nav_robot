@@ -189,3 +189,34 @@ TEST(DifferentialMpc, AccelerationFeedforwardBoostsLinearCommand) {
   EXPECT_GT(o1.v_cmd, o0.v_cmd + 0.03);
   EXPECT_NEAR(o1.a_ref, 0.4, 1e-4);
 }
+
+TEST(DifferentialMpc, OffsetFreeDisturbanceCancelsSteadyVelocityLag) {
+  // 匀速直线参考轨迹: x(t) = 0.20 * t => v_ref = 0.20 m/s
+  Eigen::MatrixX2d coeffs(4, 2);
+  coeffs << 0.0, 0.0,
+            0.20, 0.0,
+            0.0, 0.0,
+            0.0, 0.0;
+  Eigen::VectorXd T(1);
+  T << 4.0;
+  CubicTrajectory traj;
+  traj.set(coeffs, T);
+
+  MpcConfig cfg;
+  cfg.v_max = 0.35;
+  cfg.w_max = 0.60;
+  cfg.tau_v = 0.0;
+  cfg.tau_w = 0.0;
+
+  // 基准无扰动：位于参考点上，输出接近 0.20 m/s
+  DifferentialMpcController mpc0(cfg);
+  const auto o_nom = mpc0.solve(traj, 0.5, 0.10, 0.0, 0.0, 0.20, 0.0, 0.0, 0.0);
+
+  // 电池掉电/地毯阻力导致实车慢了 0.06 m/s (dist_v = -0.06) 且有向右偏转扰动 (dist_w = +0.08)
+  DifferentialMpcController mpc1(cfg);
+  const auto o_dist = mpc1.solve(traj, 0.5, 0.10, 0.0, 0.0, 0.20, 0.0, -0.06, +0.08);
+
+  // Offset-Free MPC 应自动抬升 v_cmd 抵消负向速度缺口，并给出负向 w_cmd 抵消正向偏转扰动
+  EXPECT_GT(o_dist.v_cmd, o_nom.v_cmd + 0.02);
+  EXPECT_LT(o_dist.w_cmd, o_nom.w_cmd - 0.02);
+}

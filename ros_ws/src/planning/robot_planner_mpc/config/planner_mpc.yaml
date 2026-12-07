@@ -12,6 +12,8 @@ planner_mpc_node:
     local_costmap_topic: /planning/local_costmap
     status_topic: /planning/goal_status
     debug_topic: /planning/mpc_debug
+    chassis_state_topic: /robot/chassis_state
+    adaptive_feedback_en: true
     map_yaml_path: ""
 
     control_rate: 20.0

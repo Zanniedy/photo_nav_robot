@@ -65,6 +65,13 @@ mobile_app/android/.gradle/
 mobile_app/android/local.properties
 Max_robot.apk
 Max_robot.apk.version
+max_robot_root/.dart_tool/
+max_robot_root/build/
+max_robot_root/.flutter-plugins*
+max_robot_root/android/.gradle/
+max_robot_root/android/local.properties
+Max_robot_root.apk
+Max_robot_root.apk.version
 
 # Nested third-party checkouts
 ros_ws/src/3rdparty/spdlog/

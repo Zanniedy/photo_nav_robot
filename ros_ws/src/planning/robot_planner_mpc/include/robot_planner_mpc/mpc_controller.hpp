@@ -55,7 +55,9 @@ public:
                   double y,
                   double yaw,
                   double prev_v,
-                  double prev_w);
+                  double prev_w,
+                  double dist_v = 0.0,
+                  double dist_w = 0.0);
 
   static double wrapAngle(double angle);
 

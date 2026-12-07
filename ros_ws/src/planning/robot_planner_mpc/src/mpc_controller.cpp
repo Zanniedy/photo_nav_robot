@@ -87,7 +87,9 @@ MpcOutput DifferentialMpcController::solve(const CubicTrajectory& traj,
                                            double y,
                                            double yaw,
                                            double prev_v,
-                                           double prev_w) {
+                                           double prev_w,
+                                           double dist_v,
+                                           double dist_w) {
   const auto t0 = std::chrono::steady_clock::now();
   MpcOutput out;
   if (traj.empty()) {
@@ -197,8 +199,23 @@ MpcOutput DifferentialMpcController::solve(const CubicTrajectory& traj,
   H.diagonal() += r_diag;
   H = 0.5 * (H + H.transpose());
 
+  // 无静差 MPC（Offset-Free MPC）扰动偏置注入：
+  // 预测方程 E = Phi * e0 + Gamma * (dU + D_hat)，其中 D_hat = [d_v, d_w, ...] 为 6D EKF 估计的实时速度缺口
+  // 当实车因掉电/载重/地面阻力比模型慢 d_v < 0 时，QP 自动在 20 步时域内抬升指令直到实测拟合参考轨迹
+  Eigen::VectorXd e_free = Phi * e0;
+  const double dv_clamped = std::isfinite(dist_v) ? std::clamp(dist_v, -0.14, 0.14) : 0.0;
+  const double dw_clamped = std::isfinite(dist_w) ? std::clamp(dist_w, -0.35, 0.35) : 0.0;
+  if (std::abs(dv_clamped) > 1e-5 || std::abs(dw_clamped) > 1e-5) {
+    Eigen::VectorXd d_hat(nu);
+    for (int k = 0; k < N; ++k) {
+      d_hat(2 * k + 0) = dv_clamped;
+      d_hat(2 * k + 1) = dw_clamped;
+    }
+    e_free.noalias() += Gamma * d_hat;
+  }
+
   const Eigen::VectorXd g =
-      Gamma.transpose() * (q_diag.asDiagonal() * (Phi * e0)) + D.transpose() * (rd_diag.asDiagonal() * d0);
+      Gamma.transpose() * (q_diag.asDiagonal() * e_free) + D.transpose() * (rd_diag.asDiagonal() * d0);
 
   // 5. 构建盒约束（含首步加速度率约束）
   Eigen::VectorXd lb(nu), ub(nu);
@@ -259,10 +276,10 @@ MpcOutput DifferentialMpcController::solve(const CubicTrajectory& traj,
     v_out *= std::max(0.25, std::cos(abs_eyaw));
   }
 
-  // 小偏差柔和航向死区：仅当横向误差 < 6cm、航向误差 < 5° 且所需角速度极小时归零，
-  // 横向偏差超过 6cm 时绝不吞掉转向指令，防止直线慢漂偏离轨迹
+  // 小偏差柔和航向死区：仅当横向误差 < 6cm、航向误差 < 5°、无持续角速度扰动且所需角速度极小时归零，
+  // 横向偏差超过 6cm 或 EKF 检测到持续偏航扰动时绝不吞掉转向纠偏指令，防止直线慢漂偏离轨迹
   if (std::abs(e0.y()) < 0.06 && abs_eyaw < 0.09 &&
-      std::abs(r0.omega) < 0.06 && std::abs(w_out) < 0.08) {
+      std::abs(r0.omega) < 0.06 && std::abs(dw_clamped) < 0.03 && std::abs(w_out) < 0.08) {
     w_out = 0.0;
   }
   out.v_cmd = v_out;

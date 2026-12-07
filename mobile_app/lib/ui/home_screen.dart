@@ -716,9 +716,11 @@ class _HomeScreenState extends State<HomeScreen> {
     final st = widget.controller.status.state;
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: const Color(0xFF1E2532),
       builder: (ctx) => SafeArea(
-        child: Wrap(
+        child: SingleChildScrollView(
+          child: Wrap(
           children: [
             ListTile(
               leading: Icon(
@@ -759,6 +761,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 },
               ),
           ],
+        ),
         ),
       ),
     );
@@ -827,9 +830,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: const Color(0xFF1E2532),
       builder: (ctx) => SafeArea(
-        child: Wrap(
+        child: SingleChildScrollView(
+          child: Wrap(
           children: [
             ListTile(
               leading: const Icon(Icons.my_location, color: Colors.cyanAccent),
@@ -877,6 +882,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 },
               ),
           ],
+        ),
         ),
       ),
     );

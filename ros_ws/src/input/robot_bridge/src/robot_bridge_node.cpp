@@ -3,6 +3,7 @@
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float32.hpp>
 #include <std_msgs/msg/float32_multi_array.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <ament_index_cpp/get_package_share_directory.hpp>
@@ -23,6 +24,7 @@
 #include "serial_driver.hpp"
 #include "common.hpp"
 #include "cmd_control.hpp"
+#include "adaptive_chassis_model.hpp"
 
 namespace robot_bridge {
 
@@ -76,6 +78,7 @@ public:
         moving_v_full_ = this->declare_parameter<double>("cmd_moving_v_full", 0.10);  // m/s，前进速度到此值完全按"行进中"映射转向
         wz_u_moving_floor_ = this->declare_parameter<double>("cmd_wz_u_moving_floor", 0.06);  // 低于表首 u_first=0.17 柔和线性爬坡，杜绝小转向阶跃冲到 0.45+ rad/s
         u_max_       = this->declare_parameter<double>("cmd_u_max",       0.60);  // 限幅：~0.4m/s / ~2rad/s
+        raw_u_max_   = std::clamp(this->declare_parameter<double>("cmd_raw_u_max", 1.00), 0.0, 1.0);  // 开环直通摇杆上限 [-1, 1]
         set_table(vx_table_, "vx",
             this->declare_parameter<std::vector<double>>("cmd_vx_table_u", {0.28, 0.60, 1.00}),
             this->declare_parameter<std::vector<double>>("cmd_vx_table_v", {0.144, 0.40, 0.72}), true);
@@ -104,7 +107,19 @@ public:
         vx_adapt_max_std_  = this->declare_parameter<double>("cmd_vx_adapt_max_std",  0.15);  // m/s，EKF 速度标准差上限：稳态约 0.1（q_vel_acc=0.05），初始化/重置时 0.5，只用来排除后者
         vx_stall_ratio_    = this->declare_parameter<double>("cmd_vx_stall_ratio",    0.3);   // 实测 < 指令×此值视为失速
         odom_timeout_      = this->declare_parameter<double>("cmd_odom_timeout",      0.3);   // s
-        const std::string odom_topic = this->declare_parameter<std::string>("odom_topic", "/lio_ekf_odom");
+        const std::string odom_topic = this->declare_parameter<std::string>("odom_topic", "/processing/odometry");
+        // 快慢双层自适应底盘模型 + 6D 状态扰动 EKF（支持运行时 ros2 param set 热切换）
+        adaptive_model_en_ = this->declare_parameter<bool>  ("cmd_adaptive_model_en", true);
+        dual_ekf_en_       = this->declare_parameter<bool>  ("cmd_dual_ekf_en",       true);
+        lever_arm_imu_y_   = this->declare_parameter<double>("lever_arm_imu_y",       0.0814); // base_link->imu_link Y 杆臂 (m)
+        {
+            AdaptiveChassisParams ap;
+            ap.nominal_u_max = u_max_;
+            ap.enable_slow_param_id       = this->declare_parameter<bool>("ekf_slow_param_id", true);
+            ap.enable_delay_id            = this->declare_parameter<bool>("ekf_delay_id",      true);
+            ap.enable_table_online_update = this->declare_parameter<bool>("ekf_table_update",  true);
+            dual_ekf_ = ChassisDualEstimator(ap);
+        }
         cmd_timeout_ = this->declare_parameter<double>("cmd_timeout",     0.5);   // s
         // 平滑：nav2 控制器 10Hz 输出是阶梯状的，这里以 tx_rate 做加速度 + 加加速度限制（S 曲线）后再换算摇杆量
         // （先限幅再过死区映射：起步直接跳过死区，不会因为慢慢爬坡而起步更迟）
@@ -169,6 +184,17 @@ public:
                 last_cmd_time_ = std::chrono::steady_clock::now();
             });
 
+        // 开环标定直通通道：linear.x = u_vy ∈ [-1, 1], angular.z = u_wz ∈ [-1, 1]（ROS 符号：前正/左正）
+        // 绕过 SpeedTable / SmoothAxis / RatePi / u_max_，仍受 /robot/estop 急停与 cmd_timeout 看门狗保护
+        raw_u_sub_ = this->create_subscription<geometry_msgs::msg::Twist>(
+            "/robot/cmd_raw_u", 10,
+            [this](const geometry_msgs::msg::Twist::SharedPtr msg) {
+                std::lock_guard<std::mutex> lk(tx_mutex_);
+                raw_u_vx_        = std::isfinite(msg->linear.x) ? msg->linear.x : 0.0;
+                raw_u_wz_        = std::isfinite(msg->angular.z) ? msg->angular.z : 0.0;
+                last_raw_u_time_ = std::chrono::steady_clock::now();
+            });
+
         // EKF 速度：只用于线速度前馈增益自适应
         odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
             odom_topic, 10,
@@ -184,6 +210,8 @@ public:
 
         // 调参用：[target_vx, cur_vx, meas_vx, u_vx, k_vx, target_wz, cur_wz, meas_wz, u_wz, i_wz]
         debug_pub_ = this->create_publisher<std_msgs::msg::Float32MultiArray>("/robot/cmd_debug", 10);
+        // 6D EKF + 慢层在线能力状态（16 字段固定协议，供 planner_mpc 规划与控制闭环使用）
+        chassis_state_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/robot/chassis_state", 10);
 
         // 增益、开关、表都可以运行时 ros2 param set
         param_cb_ = this->add_on_set_parameters_callback(
@@ -247,51 +275,99 @@ private:
     void control_step(double dt) {
         double meas_wz = 0.0;
         const bool gyro_ok = gyro_rate(meas_wz);
+        const double now_s = this->now().seconds();
         float dbg[10];
+        ChassisStateSnapshot snap{};
+        bool publish_state = false;
         {
             std::lock_guard<std::mutex> lk(tx_mutex_);
-            const double age = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - last_cmd_time_).count();
+            const auto now_tp = std::chrono::steady_clock::now();
+            const double age = std::chrono::duration<double>(now_tp - last_cmd_time_).count();
+            const double raw_age = std::chrono::duration<double>(now_tp - last_raw_u_time_).count();
+            const bool raw_active = (last_raw_u_time_.time_since_epoch().count() != 0) && (raw_age <= cmd_timeout_);
+
             if (age > cmd_timeout_) target_vx_ = target_wz_ = 0.0;
-            if (estop_) {               // 急停期间不管 cmd_vel 是什么都输出 0
+            if (!raw_active) raw_u_vx_ = raw_u_wz_ = 0.0;
+
+            double u_vx = 0.0;
+            double u_wz = 0.0;
+            if (estop_) {               // 急停期间不管 cmd_vel / cmd_raw_u 是什么都输出 0
                 apply_estop(target_vx_, target_wz_, vx_s_, wz_s_);
+                raw_u_vx_ = raw_u_wz_ = 0.0;
+                cur_vx_ = cur_wz_ = 0.0;
                 wz_pi_.reset();
-            }
-            cur_vx_ = vx_s_.step(target_vx_, dt, vx_acc_, vx_dec_, vx_jerk_);
-            cur_wz_ = wz_s_.step(target_wz_, dt, wz_acc_, wz_dec_, wz_jerk_);
-
-            // 线速度：min 判定用原始指令，增益 k 只放大查表输入
-            const double u_vx = std::abs(cur_vx_) < vx_min_cmd_ ? 0.0
-                : feedforward_u(vx_gain(cur_vx_).k * cur_vx_, vx_table_, 0.0, u_max_);
-
-            // 角速度：前馈为 0（指令低于门限）时停转并清积分；换向清积分。
-            // moving：前进越快越按"行进中"映射，没有起步死区补偿，保证边走边转是连续的
-            const double moving = std::clamp(std::abs(cur_vx_) / moving_v_full_, 0.0, 1.0);
-            double u_wz = feedforward_wz(
-                cur_wz_, wz_table_, wz_min_cmd_, wz_min_moving_, u_max_, moving, wz_u_moving_floor_);
-            wz_pi_.u_floor = (1.0 - moving) * wz_u_floor_ + moving * wz_moving_pi_floor_;
-            const int sgn = u_wz > 0.0 ? 1 : (u_wz < 0.0 ? -1 : 0);
-            if (sgn != wz_sgn_) { wz_pi_.reset(); wz_sgn_ = sgn; }
-            if (sgn != 0 && wz_closed_loop_ && gyro_ok) {
-                wz_pi_.u_max = u_max_;
-                u_wz = wz_pi_.step(sgn, cur_wz_ - meas_wz, u_wz, dt);
+            } else if (raw_active) {
+                // 开环直通模式：直接下发原始 [-1, 1] 摇杆量，重置闭环状态避免切回时跳变
+                vx_s_.reset();
+                wz_s_.reset();
+                wz_pi_.reset();
+                wz_sgn_ = 0;
+                cur_vx_ = 0.0;
+                cur_wz_ = 0.0;
+                u_vx = std::clamp(raw_u_vx_, -raw_u_max_, raw_u_max_);
+                u_wz = std::clamp(raw_u_wz_, -raw_u_max_, raw_u_max_);
             } else {
-                wz_pi_.reset();
+                cur_vx_ = vx_s_.step(target_vx_, dt, vx_acc_, vx_dec_, vx_jerk_);
+                cur_wz_ = wz_s_.step(target_wz_, dt, wz_acc_, wz_dec_, wz_jerk_);
+
+                const double moving = std::clamp(std::abs(cur_vx_) / moving_v_full_, 0.0, 1.0);
+                if (adaptive_model_en_ && dual_ekf_en_) {
+                    // 使用在线维护的 2D 耦合模型反解前馈 (u_vx, u_wz)，天然处理行进中转向 +60%~100% 耦合与死区悬崖
+                    dual_ekf_.model().invertToU(
+                        cur_vx_, cur_wz_,
+                        vx_min_cmd_, wz_min_cmd_, wz_min_moving_,
+                        u_max_, u_vx, u_wz);
+                } else {
+                    // 传统 1D 查表前馈回退
+                    u_vx = std::abs(cur_vx_) < vx_min_cmd_ ? 0.0
+                        : feedforward_u(vx_gain(cur_vx_).k * cur_vx_, vx_table_, 0.0, u_max_);
+                    u_wz = feedforward_wz(
+                        cur_wz_, wz_table_, wz_min_cmd_, wz_min_moving_, u_max_, moving, wz_u_moving_floor_);
+                }
+
+                // 100Hz 陀螺仪 PI 角速度内环：叠加在前馈上压制瞬态超调
+                wz_pi_.u_floor = (1.0 - moving) * wz_u_floor_ + moving * wz_moving_pi_floor_;
+                const int sgn = u_wz > 0.0 ? 1 : (u_wz < 0.0 ? -1 : 0);
+                if (sgn != wz_sgn_) { wz_pi_.reset(); wz_sgn_ = sgn; }
+                if (sgn != 0 && wz_closed_loop_ && gyro_ok) {
+                    wz_pi_.u_max = u_max_;
+                    u_wz = wz_pi_.step(sgn, cur_wz_ - meas_wz, u_wz, dt);
+                } else {
+                    wz_pi_.reset();
+                }
+
+                // 记录指令历史，线速度自适应按 odom 时间戳回查（对齐 MCU 和估计的滞后）
+                cmd_hist_.push_back({now_s, cur_vx_, cur_wz_});
+                while (cmd_hist_.size() > 200) cmd_hist_.pop_front();
             }
 
-            // 记录指令历史，线速度自适应按 odom 时间戳回查（对齐 MCU 和估计的滞后）
-            cmd_hist_.push_back({this->now().seconds(), cur_vx_, cur_wz_});
-            while (cmd_hist_.size() > 200) cmd_hist_.pop_front();
+            // 快层 6D 状态+扰动 EKF 预测与 100Hz 陀螺更新（覆盖闭环与开环全工况）
+            if (dual_ekf_en_) {
+                dual_ekf_.predict(now_s, dt, u_vx, u_wz);
+                if (gyro_ok) {
+                    dual_ekf_.updateGyro(now_s, meas_wz);
+                }
+                snap = dual_ekf_.snapshot(now_s, u_max_);
+                publish_state = true;
+            }
 
             // 队列只留最新一帧，串口慢时不积压旧指令
             while (!tx_queue_.empty()) tx_queue_.pop();
             tx_queue_.push(TxTask{1, static_cast<float>(u_vx), static_cast<float>(cmd_wz_sign_ * u_wz)});
 
-            const double v[10] = {target_vx_, cur_vx_, meas_vx_, u_vx, vx_gain(cur_vx_).k,
-                                  target_wz_, cur_wz_, gyro_ok ? meas_wz : NAN, u_wz, wz_pi_.integ};
+            const double v[10] = {raw_active ? u_vx : target_vx_, cur_vx_, meas_vx_, u_vx,
+                                  (adaptive_model_en_ && dual_ekf_en_) ? snap.k_v_fwd : vx_gain(cur_vx_).k,
+                                  raw_active ? u_wz : target_wz_, cur_wz_, gyro_ok ? meas_wz : NAN, u_wz, wz_pi_.integ};
             for (int i = 0; i < 10; ++i) dbg[i] = static_cast<float>(v[i]);
         }
         tx_cv_.notify_one();
+
+        if (publish_state && chassis_state_pub_->get_subscription_count() > 0) {
+            std_msgs::msg::Float64MultiArray sm;
+            const auto arr = snap.toArray();
+            sm.data.assign(arr.begin(), arr.end());
+            chassis_state_pub_->publish(sm);
+        }
 
         if (debug_pub_->get_subscription_count() > 0) {
             std_msgs::msg::Float32MultiArray m;
@@ -300,14 +376,30 @@ private:
         }
     }
 
-    // ── EKF 速度 → 线速度前馈增益自适应 ────────────────────────────────────
-    // 只在"稳定直行"时更新：指令（回查到 delay 之前）够快、近似匀速、不怎么转、估计不确定度够小
+    // ── EKF 速度 → 杆臂扣除 + 快层 6D EKF 更新 + 慢层门控参数辨识 ────────────
     void on_odom(const nav_msgs::msg::Odometry& msg) {
-        const double t     = rclcpp::Time(msg.header.stamp).seconds();
-        const double v     = msg.twist.twist.linear.x;
+        const double now_s = this->now().seconds();
+        const double hdr_t = rclcpp::Time(msg.header.stamp).seconds();
+        const double t     = (hdr_t > 0.0 && std::abs(now_s - hdr_t) < 2.0) ? hdr_t : now_s;
+        const double wz    = msg.twist.twist.angular.z;
+        const bool is_base = (msg.child_frame_id == "base_link" || msg.child_frame_id == "base_footprint");
+        // 若里程计在 imu_link 系下，扣除水平杆臂虚假前进速度 v_base = v_imu + w_z * r_y
+        const double v     = is_base ? msg.twist.twist.linear.x
+                                     : (msg.twist.twist.linear.x + wz * lever_arm_imu_y_);
         const double var_v = msg.twist.covariance[0];
         std::lock_guard<std::mutex> lk(tx_mutex_);
         meas_vx_ = v;
+
+        if (dual_ekf_en_) {
+            dual_ekf_.updateOdom(t, v, wz, var_v);
+            const auto snap = dual_ekf_.snapshot(now_s, u_max_);
+            RCLCPP_DEBUG_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                "[DUAL-EKF] v=%.3f(m=%.3f) w=%.3f d=(%+.3f,%+.3f) td=(%.2f,%.2f) tau=(%.2f,%.2f) k_v=%.2f k_wm=%.2f vmax=%.2f",
+                snap.v_hat, v, snap.w_hat, snap.d_v, snap.d_w,
+                snap.t_d_v, snap.t_d_w, snap.tau_v, snap.tau_w,
+                snap.k_v_fwd, snap.k_w_moving, snap.v_max_eff);
+        }
+
         if (!vx_adapt_ || cmd_hist_.empty()) return;
 
         CmdSample a{}, b{};
@@ -375,6 +467,10 @@ private:
             else if (n == "cmd_vx_min")           vx_min_cmd_ = p.as_double();
             else if (n == "cmd_wz_min")           wz_min_cmd_ = p.as_double();
             else if (n == "cmd_u_max")            u_max_ = p.as_double();
+            else if (n == "cmd_raw_u_max")        raw_u_max_ = std::clamp(p.as_double(), 0.0, 1.0);
+            else if (n == "cmd_adaptive_model_en") adaptive_model_en_ = p.as_bool();
+            else if (n == "cmd_dual_ekf_en")      dual_ekf_en_ = p.as_bool();
+            else if (n == "lever_arm_imu_y")      lever_arm_imu_y_ = p.as_double();
             else if (n == "cmd_vx_acc")           vx_acc_ = p.as_double();
             else if (n == "cmd_vx_dec")           vx_dec_ = p.as_double();
             else if (n == "cmd_wz_acc")           wz_acc_ = p.as_double();
@@ -610,11 +706,13 @@ private:
     std::condition_variable tx_cv_;
     std::thread             tx_thread_;
     double                  target_vx_{0.0}, target_wz_{0.0};         // 受 tx_mutex_ 保护
+    double                  raw_u_vx_{0.0},  raw_u_wz_{0.0};          // 受 tx_mutex_ 保护
     double                  cur_vx_{0.0},    cur_wz_{0.0};            // 受 tx_mutex_ 保护
     std::chrono::steady_clock::time_point last_cmd_time_{};          // 受 tx_mutex_ 保护
+    std::chrono::steady_clock::time_point last_raw_u_time_{};        // 受 tx_mutex_ 保护
     double                  tx_rate_, vx_acc_, vx_dec_, wz_acc_, wz_dec_, vx_jerk_, wz_jerk_;
     SmoothAxis              vx_s_, wz_s_;                            // 受 tx_mutex_ 保护
-    double                  vx_min_cmd_, wz_min_cmd_, u_max_;      // 以下控制参数/状态受 tx_mutex_ 保护
+    double                  vx_min_cmd_, wz_min_cmd_, u_max_, raw_u_max_{1.0};      // 以下控制参数/状态受 tx_mutex_ 保护
     double                  wz_min_moving_, moving_v_full_, wz_u_floor_, wz_moving_pi_floor_, wz_u_moving_floor_;
     SpeedTable              vx_table_, wz_table_;
     bool                    wz_closed_loop_{true};
@@ -628,6 +726,10 @@ private:
     double                  meas_vx_{0.0};
     double                  last_adapt_t_{-1.0};
     std::deque<CmdSample>   cmd_hist_;
+    bool                    adaptive_model_en_{true};
+    bool                    dual_ekf_en_{true};
+    double                  lever_arm_imu_y_{0.0814};
+    ChassisDualEstimator    dual_ekf_;
 
     // 陀螺反馈（imu_worker 写，发送定时器读）
     std::mutex              gyro_mutex_;
@@ -669,6 +771,7 @@ private:
     std::atomic<bool> estop_{false};
 
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_sub_;
+    rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr raw_u_sub_;
     rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr        yaw_pub_;
     rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr        yaw_speed_pub_;
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr         imu_pub_;
@@ -676,6 +779,7 @@ private:
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr    odom_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr        estop_sub_;
     rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr debug_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr chassis_state_pub_;
     OnSetParametersCallbackHandle::SharedPtr                    param_cb_;
 };
 

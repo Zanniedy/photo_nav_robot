@@ -363,112 +363,141 @@ class _NavigationPanelState extends State<NavigationPanel> {
     );
   }
 
-  Widget _buildPointsList(String st, List<WayPoint> points) {
+  List<Widget> _buildPointsItems(
+    BuildContext context,
+    String st,
+    List<WayPoint> points,
+  ) {
     final canGoto = st == SysState.navReady || st == SysState.patrolPaused;
     final canEdit = st == SysState.relocalizing || canGoto;
     if (points.isEmpty) {
-      return const Center(
-        child: Text(
-          '暂无点位\n点「地图标点」直接点选地图，或点「录点」记录当前位置',
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 11, color: Colors.white38),
+      return const [
+        Padding(
+          padding: EdgeInsets.symmetric(vertical: 20),
+          child: Text(
+            '暂无点位\n点「地图标点」直接点选地图，或点「录点」记录当前位置',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 11, color: Colors.white38),
+          ),
+        ),
+      ];
+    }
+    return points.map((p) {
+      return Container(
+        margin: const EdgeInsets.only(bottom: 5),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(
+          color: const Color(0xFF232B3A),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          children: [
+            GestureDetector(
+              onTap: canEdit
+                  ? () => controller.setHomePoint(pointId: p.id)
+                  : null,
+              child: Icon(
+                p.isHome ? Icons.home : Icons.place,
+                size: 18,
+                color: p.isHome ? Colors.amber : Colors.lightBlueAccent,
+              ),
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                p.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+            if (canEdit)
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                tooltip: '删除点位',
+                onPressed: () => controller.deletePoint(p.id),
+                icon: const Icon(Icons.delete_outline, size: 15),
+              ),
+            if (canGoto)
+              FilledButton.tonal(
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                onPressed: () {
+                  Navigator.of(context).maybePop();
+                  controller.gotoPoint(p.id);
+                },
+                child: const Text('去这', style: TextStyle(fontSize: 11)),
+              ),
+          ],
         ),
       );
-    }
-    return ListView.separated(
-      itemCount: points.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 5),
-      itemBuilder: (_, i) {
-        final p = points[i];
-        return Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-          decoration: BoxDecoration(
-            color: const Color(0xFF232B3A),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Row(
-            children: [
-              GestureDetector(
-                onTap: canEdit
-                    ? () => controller.setHomePoint(pointId: p.id)
-                    : null,
-                child: Icon(
-                  p.isHome ? Icons.home : Icons.place,
-                  size: 18,
-                  color: p.isHome ? Colors.amber : Colors.lightBlueAccent,
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  p.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12),
-                ),
-              ),
-              if (canEdit)
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  tooltip: '删除点位',
-                  onPressed: () => controller.deletePoint(p.id),
-                  icon: const Icon(Icons.delete_outline, size: 15),
-                ),
-              if (canGoto)
-                FilledButton.tonal(
-                  style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                  ),
-                  onPressed: () => controller.gotoPoint(p.id),
-                  child: const Text('去这', style: TextStyle(fontSize: 11)),
-                ),
-            ],
-          ),
-        );
-      },
-    );
+    }).toList();
   }
 
-  Widget _buildRoutesList(
+  List<Widget> _buildRoutesItems(
     BuildContext context,
     String st,
     List<PatrolRoute> routes,
     List<WayPoint> points,
   ) {
-    final canCreateRoute =
-        st == SysState.navReady || st == SysState.relocalizing || st == SysState.patrolPaused;
-    return ListView(
-      children: [
-        if (canCreateRoute)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () => _showCreateRouteDialog(context),
-                    icon: const Icon(Icons.add, size: 15),
-                    label: const Text('新建路线', style: TextStyle(fontSize: 12)),
+    final canCreateRoute = st == SysState.navReady ||
+        st == SysState.relocalizing ||
+        st == SysState.patrolPaused;
+    final items = <Widget>[
+      if (canCreateRoute)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
                   ),
+                  onPressed: () => _showCreateRouteDialog(context),
+                  icon: const Icon(Icons.add, size: 15),
+                  label: const Text('新建路线', style: TextStyle(fontSize: 12)),
                 ),
-                if (st == SysState.navReady && points.isNotEmpty) ...[
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: FilledButton.tonalIcon(
-                      onPressed: () => controller.startPatrol(
+              ),
+              if (st == SysState.navReady && points.isNotEmpty) ...[
+                const SizedBox(width: 6),
+                Expanded(
+                  child: FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () {
+                      Navigator.of(context).maybePop();
+                      controller.startPatrol(
                         pointIds: points.map((p) => p.id).toList(),
                         loop: true,
-                      ),
-                      icon: const Icon(Icons.repeat, size: 15),
-                      label: const Text('全点巡逻', style: TextStyle(fontSize: 12)),
-                    ),
+                      );
+                    },
+                    icon: const Icon(Icons.repeat, size: 15),
+                    label: const Text('全点巡逻', style: TextStyle(fontSize: 12)),
                   ),
-                ],
+                ),
               ],
-            ),
+            ],
           ),
-        ...routes.map(
+        ),
+    ];
+    if (routes.isEmpty) {
+      items.add(
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 16),
+          child: Text(
+            '暂无保存路线\n可点上方「新建路线」或直接点「全点巡逻」',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 11, color: Colors.white38),
+          ),
+        ),
+      );
+    } else {
+      items.addAll(
+        routes.map(
           (rt) => Container(
             margin: const EdgeInsets.only(bottom: 6),
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -495,16 +524,19 @@ class _NavigationPanelState extends State<NavigationPanel> {
                       visualDensity: VisualDensity.compact,
                       padding: const EdgeInsets.symmetric(horizontal: 10),
                     ),
-                    onPressed: () =>
-                        controller.startPatrol(routeId: rt.id, loop: rt.loop),
+                    onPressed: () {
+                      Navigator.of(context).maybePop();
+                      controller.startPatrol(routeId: rt.id, loop: rt.loop);
+                    },
                     child: const Text('出发', style: TextStyle(fontSize: 12)),
                   ),
               ],
             ),
           ),
         ),
-      ],
-    );
+      );
+    }
+    return items;
   }
 
   @override
@@ -523,8 +555,8 @@ class _NavigationPanelState extends State<NavigationPanel> {
       padding: const EdgeInsets.all(10),
       child: st == SysState.idle
           ? _buildIdleSidebar(context)
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+          : ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
               children: [
                 if (st == SysState.relocalizing)
                   Container(
@@ -589,225 +621,128 @@ class _NavigationPanelState extends State<NavigationPanel> {
                     ),
                   ),
                 Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
+                  spacing: 5,
+                  runSpacing: 5,
                   children: [
                     if (st == SysState.patrolling)
                       FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
                         onPressed: controller.pausePatrol,
-                        icon: const Icon(Icons.pause, size: 15),
-                        label: const Text('暂停'),
+                        icon: const Icon(Icons.pause, size: 14),
+                        label: const Text('暂停', style: TextStyle(fontSize: 11.5)),
                       ),
                     if (st == SysState.patrolPaused)
                       FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
                         onPressed: controller.resumePatrol,
-                        icon: const Icon(Icons.play_arrow, size: 15),
-                        label: const Text('继续'),
+                        icon: const Icon(Icons.play_arrow, size: 14),
+                        label: const Text('继续', style: TextStyle(fontSize: 11.5)),
                       ),
                     if (st == SysState.navReady ||
                         st == SysState.patrolling ||
                         st == SysState.patrolPaused)
                       FilledButton.tonalIcon(
-                        onPressed: controller.returnHome,
-                        icon: const Icon(Icons.home, size: 15),
-                        label: const Text('返航'),
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
+                        onPressed: () {
+                          Navigator.of(context).maybePop();
+                          controller.returnHome();
+                        },
+                        icon: const Icon(Icons.home, size: 14),
+                        label: const Text('返航', style: TextStyle(fontSize: 11.5)),
                       ),
                     if (st == SysState.patrolling ||
                         st == SysState.patrolPaused ||
                         st == SysState.returningHome)
                       OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
                         onPressed: controller.stopTask,
-                        icon: const Icon(Icons.stop, size: 15),
-                        label: const Text('停止'),
+                        icon: const Icon(Icons.stop, size: 14),
+                        label: const Text('停止', style: TextStyle(fontSize: 11.5)),
                       ),
                     if (controller.canMarkPointsOnMap &&
                         widget.onRequestMarkPoint != null)
                       OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
                         onPressed: widget.onRequestMarkPoint,
                         icon: const Icon(
                           Icons.edit_location_alt,
-                          size: 15,
+                          size: 14,
                           color: Colors.cyanAccent,
                         ),
-                        label: const Text('地图标点'),
+                        label: const Text('地图标点', style: TextStyle(fontSize: 11.5)),
                       ),
                     if (st == SysState.navReady || st == SysState.patrolPaused) ...[
                       OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
                         onPressed: () => _showQuickRecordPointDialog(context),
-                        icon: const Icon(Icons.add_location_alt, size: 15),
-                        label: const Text('录点'),
+                        icon: const Icon(Icons.add_location_alt, size: 14),
+                        label: const Text('录点', style: TextStyle(fontSize: 11.5)),
                       ),
                       OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
                         onPressed: controller.toggleManualTeleop,
                         icon: Icon(
                           Icons.gamepad,
-                          size: 15,
+                          size: 14,
                           color: controller.manualTeleopOverlay
                               ? Colors.cyanAccent
                               : Colors.white70,
                         ),
                         label: Text(
                           controller.manualTeleopOverlay ? '关摇杆' : '摇杆',
+                          style: const TextStyle(fontSize: 11.5),
                         ),
                       ),
                     ],
+                    if (controller.canEditTrack &&
+                        widget.onRequestTrackDialog != null)
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          side: BorderSide(
+                            color: controller.trackMode
+                                ? Colors.cyanAccent.withValues(alpha: 0.7)
+                                : Colors.white24,
+                          ),
+                        ),
+                        onPressed: widget.onRequestTrackDialog,
+                        icon: const Icon(
+                          Icons.alt_route,
+                          size: 14,
+                          color: Colors.cyanAccent,
+                        ),
+                        label: Text(
+                          controller.trackMode
+                              ? '轨道(${controller.currentTrack.nodes.length})'
+                              : '自由',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      ),
                   ],
                 ),
                 const SizedBox(height: 8),
-                if (controller.canEditTrack)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 6,
-                    ),
-                    margin: const EdgeInsets.only(bottom: 8),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF152530),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: controller.trackRecording
-                            ? Colors.pinkAccent
-                            : Colors.cyanAccent.withValues(alpha: 0.45),
-                      ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(
-                          children: [
-                            Icon(
-                              controller.trackRecording
-                                  ? Icons.fiber_manual_record
-                                  : Icons.alt_route,
-                              size: 15,
-                              color: controller.trackRecording
-                                  ? Colors.pinkAccent
-                                  : Colors.cyanAccent,
-                            ),
-                            const SizedBox(width: 5),
-                            Expanded(
-                              child: Text(
-                                controller.trackRecording
-                                    ? '录轨中 (${controller.trackRecordPoints.length}点)'
-                                    : '先验轨道 (${controller.currentTrack.nodes.length}点)',
-                                style: const TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: Colors.cyanAccent,
-                                ),
-                              ),
-                            ),
-                            if (widget.onRequestTrackDialog != null)
-                              InkWell(
-                                onTap: widget.onRequestTrackDialog,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 4,
-                                    vertical: 2,
-                                  ),
-                                  child: Text(
-                                    controller.trackMode ? '轨道:开 ⚙' : '自由 ⚙',
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: controller.trackMode
-                                          ? Colors.cyanAccent
-                                          : Colors.white60,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: [
-                            FilledButton.tonalIcon(
-                              style: FilledButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                padding: const EdgeInsets.symmetric(horizontal: 8),
-                              ),
-                              onPressed: () {
-                                Navigator.of(context).pop();
-                                controller.autoGenerateTrack();
-                              },
-                              icon: const Icon(Icons.auto_fix_high, size: 14),
-                              label: const Text(
-                                '一键生成',
-                                style: TextStyle(fontSize: 11.5),
-                              ),
-                            ),
-                            if (widget.onRequestTrackEdit != null)
-                              OutlinedButton.icon(
-                                style: OutlinedButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                                ),
-                                onPressed: widget.onRequestTrackEdit,
-                                icon: const Icon(Icons.edit_road, size: 14),
-                                label: const Text(
-                                  '手改轨道',
-                                  style: TextStyle(fontSize: 11.5),
-                                ),
-                              ),
-                            if (!controller.trackRecording)
-                              OutlinedButton.icon(
-                                style: OutlinedButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                                  foregroundColor: controller.canRecordTrack
-                                      ? Colors.pinkAccent.shade100
-                                      : Colors.white38,
-                                ),
-                                onPressed: () {
-                                  if (!controller.canRecordTrack) {
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      const SnackBar(
-                                        content: Text(
-                                          '请先完成 3D 重定位（进入「已就绪」）后再开始实时录轨',
-                                        ),
-                                      ),
-                                    );
-                                    return;
-                                  }
-                                  Navigator.of(context).pop();
-                                  controller.startTrackRecord();
-                                },
-                                icon: const Icon(
-                                  Icons.fiber_manual_record,
-                                  size: 14,
-                                ),
-                                label: const Text(
-                                  '实时录轨',
-                                  style: TextStyle(fontSize: 11.5),
-                                ),
-                              )
-                            else
-                              FilledButton.icon(
-                                style: FilledButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                                  backgroundColor: Colors.pinkAccent,
-                                ),
-                                onPressed: () {
-                                  Navigator.of(context).pop();
-                                  controller.stopTrackRecord(
-                                    save: true,
-                                    replace: false,
-                                  );
-                                },
-                                icon: const Icon(Icons.stop, size: 14),
-                                label: const Text(
-                                  '保存录轨',
-                                  style: TextStyle(fontSize: 11.5),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
                 SegmentedButton<int>(
                   showSelectedIcon: false,
                   segments: [
@@ -825,12 +760,12 @@ class _NavigationPanelState extends State<NavigationPanel> {
                   selected: {_navTab},
                   onSelectionChanged: (s) => setState(() => _navTab = s.first),
                 ),
+                const SizedBox(height: 8),
+                if (_navTab == 0)
+                  ..._buildPointsItems(context, st, points)
+                else
+                  ..._buildRoutesItems(context, st, routes, points),
                 const SizedBox(height: 6),
-                Expanded(
-                  child: _navTab == 0
-                      ? _buildPointsList(st, points)
-                      : _buildRoutesList(context, st, routes, points),
-                ),
                 TextButton.icon(
                   onPressed: controller.stopNavigation,
                   icon: const Icon(

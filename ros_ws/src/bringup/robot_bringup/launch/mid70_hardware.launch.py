@@ -5,10 +5,10 @@
 (robot_nav/relocalization.launch.py) 在此底座之上互斥运行，不再重复打开硬件或发布静态 TF。
 """
 
+import importlib.util
 import math
 import os
 
-import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
@@ -17,36 +17,32 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 
-def load_validated_extrinsics(path: str) -> tuple[list[float], list[float]]:
-    expanded = os.path.expanduser(path)
-    with open(expanded, encoding='utf-8') as stream:
-        document = yaml.safe_load(stream)
-    if not isinstance(document, dict) or not isinstance(document.get('calibration'), dict):
-        raise ValueError('calibration mapping is required')
-    calibration = document['calibration']
-    if calibration.get('valid') is not True:
-        raise ValueError('extrinsics are not calibrated; hardware TF stays disabled')
-    if (calibration.get('parent_frame') != 'imu_link'
-            or calibration.get('child_frame') != 'mid70_link'):
-        raise ValueError('extrinsics must map mid70_link into imu_link')
-    if calibration.get('convention') != 'p_imu = R_imu_lidar * p_lidar + t_imu_lidar':
-        raise ValueError('unexpected extrinsic transform convention')
-    translation = calibration.get('translation_m')
-    quaternion = calibration.get('quaternion_xyzw')
-    if not isinstance(translation, list) or len(translation) != 3:
-        raise ValueError('translation_m needs three values')
-    if not isinstance(quaternion, list) or len(quaternion) != 4:
-        raise ValueError('quaternion_xyzw needs four values')
-    if not all(type(v) in (int, float) and math.isfinite(v) for v in translation + quaternion):
-        raise ValueError('extrinsics must be finite numeric values')
-    if abs(sum(v * v for v in quaternion) - 1.0) > 1e-6:
-        raise ValueError('quaternion must be normalized')
-    return [float(v) for v in translation], [float(v) for v in quaternion]
+def _load_geometry_module():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vehicle_geometry.py')
+    spec = importlib.util.spec_from_file_location('robot_bringup_vehicle_geometry', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_GEOMETRY = _load_geometry_module()
+
+
+def load_validated_extrinsics(
+    path: str,
+    geometry_file: str | None = None,
+) -> tuple[list[float], list[float]]:
+    transforms = _GEOMETRY.load_vehicle_transforms(path, geometry_file=geometry_file)
+    return transforms.imu_to_lidar.translation, transforms.imu_to_lidar.quaternion_xyzw
 
 
 def build_hardware_support_nodes(context):
     calibration_file = LaunchConfiguration(
         'calibration_file', default='~/max_robot/config/extrinsics_valid.yaml'
+    ).perform(context)
+    default_geo = _GEOMETRY.resolve_default_geometry_path()
+    geometry_file = LaunchConfiguration(
+        'vehicle_geometry_file', default=default_geo
     ).perform(context)
     enable_scan = (
         LaunchConfiguration('enable_scan_projection', default='true')
@@ -54,21 +50,31 @@ def build_hardware_support_nodes(context):
         .lower()
         == 'true'
     )
-    translation, quaternion = load_validated_extrinsics(calibration_file)
+    vt = _GEOMETRY.load_vehicle_transforms(calibration_file, geometry_file=geometry_file)
 
     nodes = [
         Node(
             package='tf2_ros',
             executable='static_transform_publisher',
             name='imu_link_to_base_link',
-            arguments=['0', '0', '0', '0', '0', '0', '1', 'imu_link', 'base_link'],
+            arguments=[
+                *(str(v) for v in vt.imu_to_base.translation),
+                *(str(v) for v in vt.imu_to_base.quaternion_xyzw),
+                'imu_link',
+                'base_link',
+            ],
             output='screen',
         ),
         Node(
             package='tf2_ros',
             executable='static_transform_publisher',
             name='base_link_to_base_footprint',
-            arguments=['0', '0', '-0.9', '0', '0', '0', '1', 'base_link', 'base_footprint'],
+            arguments=[
+                '0', '0', str(vt.base_to_footprint_z_m),
+                '0', '0', '0', '1',
+                'base_link',
+                'base_footprint',
+            ],
             output='screen',
         ),
         Node(
@@ -76,8 +82,8 @@ def build_hardware_support_nodes(context):
             executable='static_transform_publisher',
             name='imu_link_to_mid70_link',
             arguments=[
-                *(str(v) for v in translation),
-                *(str(v) for v in quaternion),
+                *(str(v) for v in vt.imu_to_lidar.translation),
+                *(str(v) for v in vt.imu_to_lidar.quaternion_xyzw),
                 'imu_link',
                 'mid70_link',
             ],
@@ -94,9 +100,9 @@ def build_hardware_support_nodes(context):
                 parameters=[{
                     'input_topic': '/input/lidar',
                     'output_topic': '/scan',
-                    'output_frame': 'base_link',
-                    'extrinsic_translation': translation,
-                    'extrinsic_quaternion_xyzw': quaternion,
+                    'output_frame': vt.origin_frame,
+                    'extrinsic_translation': vt.base_to_lidar.translation,
+                    'extrinsic_quaternion_xyzw': vt.base_to_lidar.quaternion_xyzw,
                     'angle_increment': math.radians(0.5),
                     'min_range': 0.30,
                     'max_range': 10.0,
@@ -122,6 +128,11 @@ def generate_launch_description():
             'calibration_file',
             default_value='~/max_robot/config/extrinsics_valid.yaml',
             description='已标定的 imu_link -> mid70_link 外参文件',
+        ),
+        DeclareLaunchArgument(
+            'vehicle_geometry_file',
+            default_value=_GEOMETRY.resolve_default_geometry_path(bringup_share),
+            description='以旋转中心 base_link 为原点的整车几何与杆臂配置文件（空字符串表示禁用）',
         ),
         DeclareLaunchArgument(
             'input_config',

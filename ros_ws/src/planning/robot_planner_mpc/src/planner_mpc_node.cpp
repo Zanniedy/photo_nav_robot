@@ -2,6 +2,7 @@
 #include <tf2_ros/transform_listener.h>
 
 #include <Eigen/Core>
+#include <Eigen/Geometry>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -73,6 +74,8 @@ public:
     const auto local_costmap_topic = declare_parameter<std::string>("local_costmap_topic", "/planning/local_costmap");
     const auto status_topic = declare_parameter<std::string>("status_topic", "/planning/goal_status");
     const auto debug_topic = declare_parameter<std::string>("debug_topic", "/planning/mpc_debug");
+    const auto chassis_state_topic = declare_parameter<std::string>("chassis_state_topic", "/robot/chassis_state");
+    adaptive_feedback_en_ = declare_parameter<bool>("adaptive_feedback_en", true);
     const auto map_yaml_raw = declare_parameter<std::string>("map_yaml_path", "");
 
     control_rate_ = declare_parameter<double>("control_rate", 20.0);
@@ -167,6 +170,11 @@ public:
     turnaround_exit_rad_ = declare_parameter<double>("turnaround_exit_rad", 0.22);
     turnaround_wz_ = declare_parameter<double>("turnaround_wz", 0.30);
     control_delay_s_ = std::clamp(declare_parameter<double>("control_delay_s", 0.25), 0.0, 0.50);
+    base_v_max_ = v_max;
+    base_a_max_ = a_max;
+    base_w_max_ = w_max;
+    base_tau_v_ = mpc_cfg.tau_v;
+    base_tau_w_ = mpc_cfg.tau_w;
 
     RecoveryConfig rec_cfg;
     rec_cfg.backup_distance = declare_parameter<double>("backup_distance", 0.30);
@@ -246,8 +254,11 @@ public:
         [this](const sensor_msgs::msg::LaserScan::SharedPtr msg) { onScan(*msg); });
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
         odom_topic, 10, [this](const nav_msgs::msg::Odometry::SharedPtr msg) {
-          meas_v_ = msg->twist.twist.linear.x;
-          meas_w_ = msg->twist.twist.angular.z;
+          updateMeasuredVelocity(*msg);
+        });
+    chassis_state_sub_ = create_subscription<std_msgs::msg::Float64MultiArray>(
+        chassis_state_topic, 10, [this](const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
+          onChassisState(*msg);
         });
 
     const auto ctrl_period = std::chrono::duration<double>(1.0 / std::max(5.0, control_rate_));
@@ -287,6 +298,111 @@ private:
     } catch (const tf2::TransformException&) {
       return false;
     }
+  }
+
+  // 将里程计子坐标系（通常为 imu_link）速度按刚体杆臂公式换算到旋转中心 base_frame_：
+  //   v_base = R_base_child * v_child - omega_base x r_base_child
+  // 平面差速底盘取水平杆臂 (r_x, r_y) 与绕 Z 角速度 wz，消除原地旋转时的虚假线速度
+  void updateMeasuredVelocity(const nav_msgs::msg::Odometry& msg) {
+    const Eigen::Vector3d v_child(
+        msg.twist.twist.linear.x, msg.twist.twist.linear.y, msg.twist.twist.linear.z);
+    const Eigen::Vector3d w_child(
+        msg.twist.twist.angular.x, msg.twist.twist.angular.y, msg.twist.twist.angular.z);
+    const std::string child_frame =
+        msg.child_frame_id.empty() ? std::string("imu_link") : msg.child_frame_id;
+
+    if (child_frame == base_frame_) {
+      meas_v_ = v_child.x();
+      meas_w_ = w_child.z();
+      return;
+    }
+
+    if (!odom_lever_cached_ || odom_lever_frame_ != child_frame) {
+      try {
+        const auto tf = tf_buffer_->lookupTransform(base_frame_, child_frame, tf2::TimePointZero);
+        const auto& t = tf.transform.translation;
+        const auto& q = tf.transform.rotation;
+        Eigen::Quaterniond q_bc(q.w, q.x, q.y, q.z);
+        if (q_bc.norm() > 1e-6) {
+          q_bc.normalize();
+          odom_lever_R_ = q_bc.toRotationMatrix();
+        } else {
+          odom_lever_R_ = Eigen::Matrix3d::Identity();
+        }
+        odom_lever_xy_ = Eigen::Vector2d(t.x, t.y);
+        odom_lever_frame_ = child_frame;
+        odom_lever_cached_ = true;
+        RCLCPP_INFO(
+            get_logger(),
+            "[自研规划MPC] 已启用速度杆臂补偿 (%s -> %s): 水平杆臂 r=(%+.3f, %+.3f)m",
+            child_frame.c_str(), base_frame_.c_str(), odom_lever_xy_.x(), odom_lever_xy_.y());
+      } catch (const tf2::TransformException&) {
+        meas_v_ = v_child.x();
+        meas_w_ = w_child.z();
+        return;
+      }
+    }
+
+    const Eigen::Vector3d v_base = odom_lever_R_ * v_child;
+    const Eigen::Vector3d w_base = odom_lever_R_ * w_child;
+    meas_v_ = v_base.x() + w_base.z() * odom_lever_xy_.y();
+    meas_w_ = w_base.z();
+  }
+
+  // 接收 robot_bridge 快慢双层 6D EKF 发布的实时状态与能力边界（16 字段固定协议）
+  void onChassisState(const std_msgs::msg::Float64MultiArray& msg) {
+    if (msg.data.size() < 16) return;
+    for (size_t i = 0; i < 16; ++i) {
+      if (!std::isfinite(msg.data[i])) return;
+    }
+    ekf_v_hat_     = msg.data[0];
+    ekf_w_hat_     = msg.data[1];
+    ekf_a_hat_     = msg.data[2];
+    ekf_dv_        = std::clamp(msg.data[3], -0.14, 0.14);
+    ekf_dw_        = std::clamp(msg.data[4], -0.35, 0.35);
+    ekf_td_v_      = std::clamp(msg.data[5], 0.08, 0.40);
+    ekf_td_w_      = std::clamp(msg.data[6], 0.08, 0.35);
+    ekf_tau_v_     = std::clamp(msg.data[7], 0.05, 0.40);
+    ekf_tau_w_     = std::clamp(msg.data[8], 0.04, 0.30);
+    ekf_v_max_eff_ = msg.data[9];
+    ekf_w_max_eff_ = msg.data[10];
+    ekf_a_max_eff_ = msg.data[11];
+    ekf_health_    = (msg.data[15] > 0.5);
+    last_ekf_mono_ = monoNow();
+  }
+
+  bool isEkfFresh(double t_mono) const {
+    return adaptive_feedback_en_ && ekf_health_ && last_ekf_mono_ > 0.0 && (t_mono - last_ekf_mono_) < 0.6;
+  }
+
+  // 根据 6D EKF + 慢层在线能力边界，同步刷新 MINCO 与 MPC 的可达速度/加速度/滞后约束（绝不超 YAML 安全天花板）
+  void syncAdaptiveLimits(double t_mono, double& eff_v_max, double& eff_w_max, double& eff_a_max) {
+    eff_v_max = base_v_max_;
+    eff_w_max = base_w_max_;
+    eff_a_max = base_a_max_;
+    double eff_tau_v = base_tau_v_;
+    double eff_tau_w = base_tau_w_;
+    if (isEkfFresh(t_mono)) {
+      eff_v_max = std::clamp(std::min(base_v_max_, ekf_v_max_eff_), 0.65 * base_v_max_, base_v_max_);
+      eff_w_max = std::clamp(std::min(base_w_max_, ekf_w_max_eff_), 0.65 * base_w_max_, base_w_max_);
+      eff_a_max = std::clamp(std::min(base_a_max_, ekf_a_max_eff_), 0.65 * base_a_max_, base_a_max_);
+      eff_tau_v = std::clamp(ekf_tau_v_, 0.05, 0.35);
+      // 角速度前馈仍保持保守，避免在延迟下放大甩头
+      eff_tau_w = std::clamp(base_tau_w_ > 1e-4 ? ekf_tau_w_ : 0.0, 0.0, 0.15);
+    }
+    auto mc = minco_.config();
+    mc.v_max = eff_v_max;
+    mc.a_max = eff_a_max;
+    mc.w_max = eff_w_max;
+    minco_.setConfig(mc);
+
+    auto pc = mpc_.config();
+    pc.v_max = eff_v_max;
+    pc.a_max = eff_a_max;
+    pc.w_max = eff_w_max;
+    pc.tau_v = eff_tau_v;
+    pc.tau_w = eff_tau_w;
+    mpc_.setConfig(pc);
   }
 
   void publishStatus(const std::string& state, const Eigen::Vector2d* goal,
@@ -651,9 +767,16 @@ private:
       return false;
     }
 
-    // 起始速度：若路径首段与当前车头夹角 >=30°，车体会先原地对齐航向，
+    // 规划前刷新实时能力上限（电量/载重变化时 MINCO 自动收紧可达速度与加速度，避免生成跟不上的轨迹）
+    const double t_plan_now = monoNow();
+    double eff_v_max = base_v_max_, eff_w_max = base_w_max_, eff_a_max = base_a_max_;
+    syncAdaptiveLimits(t_plan_now, eff_v_max, eff_w_max, eff_a_max);
+
+    // 起始速度：优先使用 6D EKF 干净真实车速 v_hat（回退 cmd_v_）；
+    // 若路径首段与当前车头夹角 >=30°，车体会先原地对齐航向，
     // 此时必须沿路径切向给温和初速，严禁把反向/侧向车头速度喂进 MINCO 导致开头甩出大回钩 (^)！
-    const double v0_mag = std::clamp(cmd_v_, 0.0, mpc_.config().v_max);
+    const double raw_v0 = isEkfFresh(t_plan_now) ? ekf_v_hat_ : cmd_v_;
+    const double v0_mag = std::clamp(raw_v0, 0.0, mpc_.config().v_max);
     Eigen::Vector2d start_vel = Eigen::Vector2d::Zero();
     const Eigen::Vector2d d0 = astar_res.waypoints[1] - astar_res.waypoints[0];
     if (d0.norm() > 1e-3) {
@@ -857,15 +980,22 @@ private:
       return;
     }
 
-    // 2.8 纯延迟状态前向预测（Smith Predictor 思想）：
-    // 针对串口通信 + MCU 执行总滞后 (~0.25s)，先用当前实测与上帧指令的融合速度前推位姿，
-    // 让 MPC 与原地对齐基于「指令真正传到车轮那一刻的预测状态」做决策，彻底消除延迟引发的过度纠偏与左右摇摆
-    const double v_eff = 0.65 * meas_v_ + 0.35 * cmd_v_;
-    const double w_eff = 0.65 * meas_w_ + 0.35 * cmd_w_;
-    const double pred_yaw = DifferentialMpcController::wrapAngle(ryaw + w_eff * control_delay_s_);
-    const double mid_yaw = DifferentialMpcController::wrapAngle(ryaw + 0.5 * w_eff * control_delay_s_);
-    const double pred_x = rx + v_eff * std::cos(mid_yaw) * control_delay_s_;
-    const double pred_y = ry + v_eff * std::sin(mid_yaw) * control_delay_s_;
+    // 2.8 纯延迟状态前向预测（Smith Predictor + 6D EKF 在线延迟/加速度前推）：
+    // 优先使用 6D EKF 干净低延迟速度 (v_hat, w_hat, a_hat) 与在线辨识纯延迟 (t_d_v, t_d_w)；
+    // 若未接入 /robot/chassis_state，无缝回退到实测与指令融合前推
+    const bool ekf_ok = isEkfFresh(t_mono);
+    double eff_v_max = base_v_max_, eff_w_max = base_w_max_, eff_a_max = base_a_max_;
+    syncAdaptiveLimits(t_mono, eff_v_max, eff_w_max, eff_a_max);
+    const double delay_v = ekf_ok ? ekf_td_v_ : control_delay_s_;
+    const double delay_w = ekf_ok ? ekf_td_w_ : control_delay_s_;
+    const double v_eff = ekf_ok
+                             ? std::clamp(ekf_v_hat_ + 0.5 * ekf_a_hat_ * delay_v, -0.5, eff_v_max)
+                             : (0.65 * meas_v_ + 0.35 * cmd_v_);
+    const double w_eff = ekf_ok ? ekf_w_hat_ : (0.65 * meas_w_ + 0.35 * cmd_w_);
+    const double pred_yaw = DifferentialMpcController::wrapAngle(ryaw + w_eff * delay_w);
+    const double mid_yaw = DifferentialMpcController::wrapAngle(ryaw + 0.5 * w_eff * delay_w);
+    const double pred_x = rx + v_eff * std::cos(mid_yaw) * delay_v;
+    const double pred_y = ry + v_eff * std::sin(mid_yaw) * delay_v;
     const Eigen::Vector2d pred_pos(pred_x, pred_y);
 
     // 3. 检查路径前向方向与车头夹角：>60° 时先原地对准航向到 <13° 再起步前行，并用预测航向提前收手防甩过头
@@ -960,10 +1090,12 @@ private:
       return;
     }
 
-    // 4. 误差态 LTV-MPC 同步求解 (v, w) 追踪空间投影前瞻点 MINCO (p, v, a, yaw, w, alpha)
-    // 使用延迟补偿后的预测位姿 (pred_x, pred_y, pred_yaw) 求解，前瞻 t_eval 同步前移 control_delay_s_
-    const double t_eval = std::min(traj_.totalDuration(), traj_t_cursor_ + 0.35 + control_delay_s_);
-    const auto mpc_out = mpc_.solve(traj_, t_eval, pred_x, pred_y, pred_yaw, cmd_v_, cmd_w_);
+    // 4. 无静差误差态 LTV-MPC 同步求解 (v, w) 追踪空间投影前瞻点 MINCO (p, v, a, yaw, w, alpha)
+    // 使用延迟补偿后的预测位姿 (pred_x, pred_y, pred_yaw) 与 6D EKF 实时扰动 (d_v, d_w) 迭代收敛至零静差
+    const double t_eval = std::min(traj_.totalDuration(), traj_t_cursor_ + 0.35 + delay_v);
+    const double dist_v = ekf_ok ? ekf_dv_ : 0.0;
+    const double dist_w = ekf_ok ? ekf_dw_ : 0.0;
+    const auto mpc_out = mpc_.solve(traj_, t_eval, pred_x, pred_y, pred_yaw, cmd_v_, cmd_w_, dist_v, dist_w);
 
     cmd_v_ = mpc_out.v_cmd;
     // 角速度输出一阶低通阻尼 + 斜率限幅，彻底杜绝通信延迟下左右来回甩头
@@ -990,17 +1122,19 @@ private:
 
     RCLCPP_INFO_THROTTLE(
         get_logger(), *get_clock(), 1000,
-        "[MPC跟踪] t=%.1f/%.1fs e=(%.2f,%.2fm,%.1f°) v=%.2f->%.2f(实%.2f) w=%.2f->%.2f(实%.2f) qp=%.2fms",
+        "[MPC跟踪] t=%.1f/%.1fs e=(%.2f,%.2fm,%.1f°) v=%.2f->%.2f(实%.2f) w=%.2f->%.2f(实%.2f) d=(%+.2f,%+.2f) td=%.2fs vmax=%.2f qp=%.2fms",
         t_eval, traj_.totalDuration(),
         mpc_out.err.x(), mpc_out.err.y(), mpc_out.err.z() * 57.2957795,
-        mpc_out.v_ref, cmd_v_, meas_v_, mpc_out.w_ref, cmd_w_, meas_w_, mpc_out.solve_ms);
+        mpc_out.v_ref, cmd_v_, ekf_ok ? ekf_v_hat_ : meas_v_,
+        mpc_out.w_ref, cmd_w_, ekf_ok ? ekf_w_hat_ : meas_w_,
+        dist_v, dist_w, delay_v, eff_v_max, mpc_out.solve_ms);
 
     if (debug_pub_->get_subscription_count() > 0) {
       std_msgs::msg::Float64MultiArray dbg;
       dbg.data = {mpc_out.v_ref, mpc_out.a_ref, mpc_out.w_ref,
-                  cmd_v_, cmd_w_, meas_v_, meas_w_,
+                  cmd_v_, cmd_w_, ekf_ok ? ekf_v_hat_ : meas_v_, ekf_ok ? ekf_w_hat_ : meas_w_,
                   mpc_out.err.x(), mpc_out.err.y(), mpc_out.err.z(),
-                  mpc_out.solve_ms};
+                  mpc_out.solve_ms, dist_v, dist_w, delay_v, delay_w, eff_v_max};
       debug_pub_->publish(dbg);
     }
   }
@@ -1047,6 +1181,7 @@ private:
   rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr tracks_reload_sub_;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr chassis_state_sub_;
 
   rclcpp::TimerBase::SharedPtr control_timer_;
   rclcpp::TimerBase::SharedPtr map_reload_timer_;
@@ -1073,6 +1208,30 @@ private:
   double cmd_w_ = 0.0;
   double meas_v_ = 0.0;
   double meas_w_ = 0.0;
+  bool adaptive_feedback_en_ = true;
+  double base_v_max_ = 0.28;
+  double base_a_max_ = 0.45;
+  double base_w_max_ = 0.34;
+  double base_tau_v_ = 0.15;
+  double base_tau_w_ = 0.0;
+  double ekf_v_hat_ = 0.0;
+  double ekf_w_hat_ = 0.0;
+  double ekf_a_hat_ = 0.0;
+  double ekf_dv_ = 0.0;
+  double ekf_dw_ = 0.0;
+  double ekf_td_v_ = 0.25;
+  double ekf_td_w_ = 0.18;
+  double ekf_tau_v_ = 0.14;
+  double ekf_tau_w_ = 0.09;
+  double ekf_v_max_eff_ = 0.40;
+  double ekf_w_max_eff_ = 1.40;
+  double ekf_a_max_eff_ = 0.45;
+  bool ekf_health_ = false;
+  double last_ekf_mono_ = -1.0;
+  bool odom_lever_cached_ = false;
+  std::string odom_lever_frame_;
+  Eigen::Matrix3d odom_lever_R_ = Eigen::Matrix3d::Identity();
+  Eigen::Vector2d odom_lever_xy_ = Eigen::Vector2d::Zero();
 };
 
 }  // namespace robot_planner_mpc

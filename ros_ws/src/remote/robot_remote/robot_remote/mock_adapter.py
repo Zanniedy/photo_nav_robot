@@ -181,6 +181,11 @@ class MockAdapter:
                 self._vx = 0.0
                 self._wz = 0.0
 
+    def publish_raw_u(self, u_vy: float, u_wz: float) -> None:
+        with self._lock:
+            self._vx = max(-1.0, min(1.0, float(u_vy)))
+            self._wz = max(-1.0, min(1.0, float(u_wz)))
+
     def set_estop(self, enabled: bool) -> None:
         with self._lock:
             self._estop = bool(enabled)

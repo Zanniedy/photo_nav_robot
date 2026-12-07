@@ -1,0 +1,47 @@
+# 整车刚体几何先验与标定配置（唯一真源，以差速底盘旋转中心 base_link 为原点）
+#
+# ROS REP-103 坐标系约定（单位：米 m，Z 轴严格垂直水平地面向上）：
+#   +X = 车头前进方向
+#   +Y = 车体左侧方向
+#   +Z = 竖直向上
+#
+# 标定溯源（2026-12-07 实机遥控录包 calib_lever_calib_20261207_224703，含静止段 + CW 2.15圈 + CCW 1.76圈 + 两段 2.8m 直线）：
+#   - 尺测先验（草图方式 A: +X右/+Y前 cm -> ROS）:
+#       IMU (-8, -4) cm => [-0.0400, +0.0800, 0.00] m
+#       雷达 (-3, +6) cm => [+0.0600, +0.0300, 1.20] m
+#   - 静止重力对齐 + 地面平面拟合（地面 RMS=5.9mm，雷达离地 1.304m）：
+#       IMU 相对水平面存在安装倾角 (roll=+2.26°, pitch=-1.46°)，在 1.2m 杆高上会引入 5.6cm 假水平杆臂；
+#       雷达相对水平面倾角 (roll=-0.16°, pitch=+1.13°)；
+#   - 闭式线性最小二乘精标旋转中心杆臂（Y 向与尺测吻合至 1.2mm，X 向实际转动中心后移 2.3cm，直行 Yaw 偏角 < 0.7°）：
+#       原地转虚假甩动 RMS 从 22.7~24.1cm（旧外参无杆臂）压降至 3.4~4.0cm（降幅 >82%）；
+#       虚假前进速度 vx 从 -0.056 m/s 压降至 -0.010 m/s。
+#
+# 使用说明：
+#   1. 后续重标时可运行 python3 tools/calibrate_lever_arm.py --bag <bag目录> --write-config <本文件>
+#   2. 板端运行时优先读取 ~/max_robot/config/vehicle_geometry.yaml；不存在时回退读取本默认文件。
+
+vehicle_geometry:
+  enabled: true
+  origin_frame: base_link
+  footprint_frame: base_footprint
+  imu_frame: imu_link
+  lidar_frame: mid70_link
+
+  # 旋转中心 base_link 到地面投影 base_footprint 的 Z 偏置（m）
+  base_to_footprint_z_m: -0.90
+
+  # IMU 在水平旋转中心 base_link 下的标定位置与安装姿态
+  # translation_m: [x_前, y_左, z_上]（单位 m）
+  # quaternion_xyzw: [qx, qy, qz, qw]（静止重力对齐，消除 +2.46° roll / -1.53° pitch 倾角）
+  imu_in_base:
+    translation_m: [-0.0110, 0.0814, 0.0]
+    quaternion_xyzw: [0.021499, -0.01333, 0.0, 0.99968]
+
+  # 雷达（MID-70）在水平旋转中心 base_link 下的标定位置与安装姿态
+  # 自动推导出进入 zhao_lio 的 T_imu_lidar ≈ [+0.1320, +0.0016, +1.1979], q ≈ [-0.022906, +0.023222, -0.000194, +0.999468]
+  lidar_in_base:
+    translation_m: [0.0890, 0.0314, 1.20]
+    quaternion_xyzw: [-0.001408, 0.009896, 0.0, 0.99995]
+
+  # true: 用整车几何自洽推导 T_imu_lidar，保证 base / imu / lidar 三者闭环一致
+  override_imu_to_lidar_translation: true
